@@ -8,6 +8,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.minecraft.client.Minecraft;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.InteractionResult;
@@ -16,17 +17,26 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.MaceItem;
 import net.minecraft.world.item.TridentItem;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.Random;
+import java.util.UUID;
 
 public class PvPBotLT4Client implements ClientModInitializer {
 
     private static boolean strafeEnabled = false;
+    private static boolean critEnabled = false;
     private static String botName = "Bot";
 
+    private static UUID lockedOpponentUuid = null;
     private static int ticksRemaining = 0;
     private static String pendingStopCommand = null;
+
+    private static boolean continuousJumpingForRunner = false;
+    private static boolean continuousJumpingForFood = false;
+
     private static int lastBotSwingTick = -100;
+    private static int lastCritHitTick = -100;
     private static int clientTicks = 0;
     private static final Random RANDOM = new Random();
 
@@ -39,11 +49,16 @@ public class PvPBotLT4Client implements ClientModInitializer {
     }
 
     private void registerDisconnectCleanup() {
-        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
-            cancelStrafe(client);
-            clientTicks = 0;
-            lastBotSwingTick = -100;
-        });
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> resetAllState(client));
+    }
+
+    private void resetAllState(Minecraft client) {
+        cancelStrafe(client);
+        stopContinuousJump(client);
+        lockedOpponentUuid = null;
+        clientTicks = 0;
+        lastBotSwingTick = -100;
+        lastCritHitTick = -100;
     }
 
     private void registerCommands() {
@@ -64,8 +79,29 @@ public class PvPBotLT4Client implements ClientModInitializer {
                             .executes(ctx -> {
                                 strafeEnabled = false;
                                 cancelStrafe(ctx.getSource().getClient());
+                                stopContinuousJump(ctx.getSource().getClient());
                                 ctx.getSource().sendFeedback(Component.literal(
                                     "§8[§bBot§8] §7Strafe: §cDISABLED"
+                                ));
+                                return 1;
+                            })
+                        )
+                    )
+                    .then(ClientCommandManager.literal("crit")
+                        .then(ClientCommandManager.literal("true")
+                            .executes(ctx -> {
+                                critEnabled = true;
+                                ctx.getSource().sendFeedback(Component.literal(
+                                    "§8[§bBot§8] §7Falling Crit Mode: §aENABLED §8(Target: §f" + botName + "§8)"
+                                ));
+                                return 1;
+                            })
+                        )
+                        .then(ClientCommandManager.literal("false")
+                            .executes(ctx -> {
+                                critEnabled = false;
+                                ctx.getSource().sendFeedback(Component.literal(
+                                    "§8[§bBot§8] §7Falling Crit Mode: §cDISABLED"
                                 ));
                                 return 1;
                             })
@@ -75,6 +111,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                         .then(ClientCommandManager.argument("botname", StringArgumentType.word())
                             .executes(ctx -> {
                                 botName = StringArgumentType.getString(ctx, "botname");
+                                lockedOpponentUuid = null;
                                 ctx.getSource().sendFeedback(Component.literal(
                                     "§8[§bBot§8] §7Bot target: §f" + botName
                                 ));
@@ -87,9 +124,16 @@ public class PvPBotLT4Client implements ClientModInitializer {
     }
 
     private void registerHitListener() {
-        // Triggers when you hit the bot while it holds a weapon
         AttackEntityCallback.EVENT.register((player, level, hand, target, hitResult) -> {
-            if (!level.isClientSide() || !strafeEnabled || ticksRemaining > 0) {
+            if (!level.isClientSide()) {
+                return InteractionResult.PASS;
+            }
+
+            if (target instanceof Player targetPlayer && !isBotEntity(targetPlayer) && !isRealPlayer(targetPlayer)) {
+                lockedOpponentUuid = targetPlayer.getUUID();
+            }
+
+            if (!strafeEnabled || ticksRemaining > 0) {
                 return InteractionResult.PASS;
             }
 
@@ -97,8 +141,13 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 return InteractionResult.PASS;
             }
 
-            if (target instanceof Player targetPlayer && !isHoldingWeapon(targetPlayer)) {
-                return InteractionResult.PASS;
+            if (target instanceof Player targetPlayer) {
+                if (isHoldingFood(targetPlayer)) {
+                    return InteractionResult.PASS;
+                }
+                if (!isAllowedStrafeHand(targetPlayer)) {
+                    return InteractionResult.PASS;
+                }
             }
 
             triggerStrafe();
@@ -114,75 +163,204 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
             clientTicks++;
 
-            // Handle pending stop command timer
+            // Handle timed strafe/sneak release
             if (ticksRemaining > 0) {
                 ticksRemaining--;
                 if (ticksRemaining == 0 && pendingStopCommand != null) {
                     sendCommand(client, pendingStopCommand);
                     pendingStopCommand = null;
                 }
+            }
+
+            Player bot = findBotEntity(client);
+            if (bot == null || !bot.isAlive() || isRealPlayer(bot)) {
                 return;
+            }
+
+            // Detect when the bot swings and lands a hit on a nearby non-bot, non-real player
+            Player hitOpponent = detectBotHitOpponent(client, bot);
+            if (hitOpponent != null) {
+                lockedOpponentUuid = hitOpponent.getUUID();
+                onBotHitOpponent(client, bot, hitOpponent);
             }
 
             if (!strafeEnabled) {
+                stopContinuousJump(client);
                 return;
             }
 
-            // Also trigger when the bot itself lands a hit (bot swings within reach while holding a weapon)
-            Player bot = findBotEntity(client);
-            if (bot != null && !isRealPlayer(bot) && isHoldingWeapon(bot)) {
-                if (bot.swinging && (clientTicks - lastBotSwingTick) > 6) {
-                    boolean nearTarget = !client.level.getEntitiesOfClass(
-                        Player.class,
-                        bot.getBoundingBox().inflate(3.5),
-                        other -> other != bot && other.isAlive() && other.hurtTime > 0
-                    ).isEmpty();
+            Player opponent = findLockedOpponent(client, bot);
+            if (opponent == null || !opponent.isAlive()) {
+                stopContinuousJump(client);
+                return;
+            }
 
-                    if (nearTarget) {
-                        lastBotSwingTick = clientTicks;
-                        triggerStrafe();
-                    }
+            double distance = bot.distanceTo(opponent);
+            boolean holdingFood = isHoldingFood(opponent);
+            boolean opponentLookingAtBot = isLookingAt(opponent, bot);
+
+            // 1. Opponent holding food: continuous jump until <= 4 blocks, then stop
+            if (holdingFood) {
+                if (continuousJumpingForRunner) {
+                    continuousJumpingForRunner = false;
+                    sendCommand(client, "player " + botName + " jump");
                 }
+
+                if (distance > 4.0) {
+                    if (!continuousJumpingForFood) {
+                        continuousJumpingForFood = true;
+                        sendCommand(client, "player " + botName + " jump continuous");
+                    }
+                } else if (continuousJumpingForFood) {
+                    continuousJumpingForFood = false;
+                    sendCommand(client, "player " + botName + " stop");
+                }
+                return;
+            } else if (continuousJumpingForFood) {
+                continuousJumpingForFood = false;
+                sendCommand(client, "player " + botName + " stop");
+            }
+
+            // 2. Opponent 4-10 blocks away and NOT looking at bot (running away): bunny-hop chase
+            if (distance >= 4.0 && distance <= 10.0 && !opponentLookingAtBot) {
+                if (!continuousJumpingForRunner) {
+                    continuousJumpingForRunner = true;
+                    sendCommand(client, "player " + botName + " jump continuous");
+                }
+            } else if (continuousJumpingForRunner) {
+                continuousJumpingForRunner = false;
+                sendCommand(client, "player " + botName + " jump");
             }
         });
     }
 
-    private Player findBotEntity(Minecraft client) {
-        if (client.level == null) return null;
-        for (Player p : client.level.players()) {
-            if (p.getName().getString().equalsIgnoreCase(botName)) {
-                return p;
-            }
+    private Player detectBotHitOpponent(Minecraft client, Player bot) {
+        if (client.level == null || !bot.swinging || (clientTicks - lastBotSwingTick) <= 5) {
+            return null;
+        }
+
+        for (Player candidate : client.level.getEntitiesOfClass(
+            Player.class,
+            bot.getBoundingBox().inflate(3.75),
+            other -> other != bot && other.isAlive() && !isBotEntity(other) && other.hurtTime > 0
+        )) {
+            lastBotSwingTick = clientTicks;
+            return candidate;
         }
         return null;
     }
 
-    private boolean isRealPlayer(Entity entity) {
-        if (!(entity instanceof Player player)) {
-            return false;
+    private void onBotHitOpponent(Minecraft client, Player bot, Player opponent) {
+        // Falling crit behavior when /bot crit true is enabled
+        boolean isFalling = !bot.onGround() && bot.getDeltaMovement().y < -0.04;
+        if (critEnabled && isFalling && (clientTicks - lastCritHitTick) > 4) {
+            lastCritHitTick = clientTicks;
+            sendCommand(client, "player " + botName + " attack once");
         }
-        Minecraft client = Minecraft.getInstance();
-        if (client.player != null && player.getUUID().equals(client.player.getUUID())) {
-            return true;
+
+        if (!strafeEnabled) {
+            return;
         }
-        if (player.getName().getString().equalsIgnoreCase(botName)) {
-            return false;
+
+        // Every time the bot hits a player holding food, jump once per hit
+        if (isHoldingFood(opponent)) {
+            sendCommand(client, "player " + botName + " jump once");
+            return;
         }
-        if (client.getConnection() == null) {
-            return true;
+
+        // Strafe only on weapon or empty hand (fist)
+        if (ticksRemaining <= 0 && isAllowedStrafeHand(opponent)) {
+            triggerStrafe();
         }
-        return client.getConnection().getPlayerInfo(player.getUUID()) != null;
     }
 
-    private boolean isHoldingWeapon(Player target) {
+    private Player findLockedOpponent(Minecraft client, Player bot) {
+        if (client.level == null) return null;
+
+        if (lockedOpponentUuid != null) {
+            for (Player p : client.level.players()) {
+                if (p.getUUID().equals(lockedOpponentUuid) && p != bot && !isBotEntity(p)) {
+                    return p;
+                }
+            }
+        }
+
+        // Fallback to closest non-bot, non-self player if none locked yet
+        Player nearest = null;
+        double bestDist = Double.MAX_VALUE;
+        for (Player p : client.level.players()) {
+            if (p == bot || isBotEntity(p) || p.getUUID().equals(client.player.getUUID())) {
+                continue;
+            }
+            double d = bot.distanceToSqr(p);
+            if (d < bestDist) {
+                bestDist = d;
+                nearest = p;
+            }
+        }
+        if (nearest != null) {
+            lockedOpponentUuid = nearest.getUUID();
+        }
+        return nearest;
+    }
+
+    private boolean isLookingAt(Player viewer, Entity target) {
+        Vec3 eyePos = viewer.getEyePosition(1.0F);
+        Vec3 targetCenter = target.getBoundingBox().getCenter();
+        Vec3 toTarget = targetCenter.subtract(eyePos).normalize();
+        Vec3 lookVec = viewer.getLookAngle().normalize();
+        // ~28 degree cone threshold
+        return lookVec.dot(toTarget) > 0.88 && viewer.hasLineOfSight(target);
+    }
+
+    private boolean isHoldingFood(Player player) {
+        ItemStack mainHand = player.getMainHandItem();
+        return !mainHand.isEmpty() && mainHand.has(DataComponents.FOOD);
+    }
+
+    private boolean isAllowedStrafeHand(Player target) {
         ItemStack mainHand = target.getMainHandItem();
         if (mainHand.isEmpty()) {
+            return true; // Fist / empty hand allowed
+        }
+        if (mainHand.has(DataComponents.FOOD)) {
             return false;
         }
         return mainHand.is(ItemTags.SWORDS)
             || mainHand.is(ItemTags.AXES)
             || mainHand.getItem() instanceof MaceItem
             || mainHand.getItem() instanceof TridentItem;
+    }
+
+    private Player findBotEntity(Minecraft client) {
+        if (client.level == null) return null;
+        for (Player p : client.level.players()) {
+            if (isBotEntity(p)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private boolean isBotEntity(Player player) {
+        return player.getName().getString().equalsIgnoreCase(botName);
+    }
+
+    private boolean isRealPlayer(Entity entity) {
+        if (!(entity instanceof Player player)) {
+            return false;
+        }
+        if (isBotEntity(player)) {
+            return false;
+        }
+        Minecraft client = Minecraft.getInstance();
+        if (client.player != null && player.getUUID().equals(client.player.getUUID())) {
+            return true;
+        }
+        if (client.getConnection() == null) {
+            return true;
+        }
+        return client.getConnection().getPlayerInfo(player.getUUID()) != null;
     }
 
     private void triggerStrafe() {
@@ -217,6 +395,21 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 sendCommand(client, "player " + botName + " jump once");
                 pendingStopCommand = "player " + botName + " unsneak";
                 ticksRemaining = randomRange(2, 4);
+            }
+        }
+    }
+
+    private void stopContinuousJump(Minecraft client) {
+        if (continuousJumpingForFood) {
+            continuousJumpingForFood = false;
+            if (client != null && client.player != null) {
+                sendCommand(client, "player " + botName + " stop");
+            }
+        }
+        if (continuousJumpingForRunner) {
+            continuousJumpingForRunner = false;
+            if (client != null && client.player != null) {
+                sendCommand(client, "player " + botName + " jump");
             }
         }
     }
