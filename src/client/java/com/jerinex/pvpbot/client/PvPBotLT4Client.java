@@ -6,6 +6,7 @@ import com.mojang.brigadier.suggestion.SuggestionProvider;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
@@ -31,8 +32,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static boolean announcedJoin = false;
     private static final Random RANDOM = new Random();
 
-    @SuppressWarnings("unchecked")
-    private static final SuggestionProvider BOOL_SUGGESTIONS =
+    private static final SuggestionProvider<FabricClientCommandSource> BOOL_SUGGESTIONS =
         (context, builder) -> {
             builder.suggest("true");
             builder.suggest("false");
