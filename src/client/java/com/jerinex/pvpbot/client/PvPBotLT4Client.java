@@ -44,6 +44,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static boolean aggroEnabled = false;
     private static boolean cobwebEnabled = false;
     private static boolean jumpResetEnabled = false;
+    private static boolean dodgeWebEnabled = false;
+    private static boolean anklesEnabled = false;
 
     private static String botName = "Bot";
     private static UUID lockedOpponentUuid = null;
@@ -59,6 +61,17 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static boolean webJumpLeftActive = false;
     private static boolean superSpacingMode = false;
     private static boolean superSpacingBacking = false;
+
+    // Dodgeweb state
+    private static int dodgeMoveTicksRemaining = 0;
+    private static boolean dodgeMovingLeft = false;
+    private static boolean dodgeMovingRight = false;
+    private static int dodgeFrontCooldown = 0;
+
+    // Ankles breaker state (3-4 blocks pre-encounter, 2-5 ticks each, stops on damage)
+    private static int anklesTicksRemaining = 0;
+    private static int anklesCooldownTicks = 0;
+    private static String anklesMoveDir = null;
 
     // Spacing / low-HP cobweb + gapple retreat state
     private static final int SPACING_COOLDOWN_TICKS = 400; // 20 seconds
@@ -79,11 +92,14 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static boolean pendingStunWeb = false;
     private static boolean prevOpponentOnGround = true;
 
-    // Shieldbreak & stun state
+    // Shieldbreak, stun & bot shielding state
     private static boolean wasBotShielding = false;
+    private static boolean botForcedShieldActive = false;
+    private static int botShieldHoldTicks = 0;
     private static int lastShieldBreakTick = -100;
     private static int stunFollowUpTicks = -1;
     private static int lastShieldFlashTick = -100;
+    private static int lastShieldJumpTick = -100;
 
     // Jumpreset state (1-3 ticks after getting hit, 60% chance)
     private static int pendingJumpResetTicks = -1;
@@ -92,13 +108,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static boolean wasHoldingGapples = false;
     private static boolean wasHoldingOtherFood = false;
     private static int foodBuffCooldownTicks = 0;
-
-    // Aggro state
-    private static int aggroTicksRemaining = 0;
-    private static int aggroCooldownTicks = 80;
-    private static boolean aggroStrafeRight = true;
-    private static int lastAggroMoveTick = -100;
-    private static int lastAggroHitTick = -100;
 
     // Swing & crit tracking
     private static int lastBotSwingTick = -100;
@@ -130,6 +139,12 @@ public class PvPBotLT4Client implements ClientModInitializer {
         cancelStrafe(client);
         stopContinuousJump(client);
         clearWebCombatStates(client);
+        stopBotForcedShield(client);
+        stopAnklesBreaker(client);
+        dodgeMoveTicksRemaining = 0;
+        dodgeMovingLeft = false;
+        dodgeMovingRight = false;
+        dodgeFrontCooldown = 0;
         if (wasBotShielding && client != null && client.player != null) {
             sendCommand(client, "effect clear " + botName + " minecraft:slowness");
         }
@@ -150,8 +165,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
         foodBuffCooldownTicks = 0;
         spacingCooldownRemaining = 0;
         cobwebCooldownTicks = 0;
-        aggroTicksRemaining = 0;
-        aggroCooldownTicks = 80;
         lockedOpponentUuid = null;
         trackedCobwebSlots.clear();
         fallbackCobwebCount = 64;
@@ -165,8 +178,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         lastCritHitTick = -100;
         lastShieldBreakTick = -100;
         lastShieldFlashTick = -100;
-        lastAggroMoveTick = -100;
-        lastAggroHitTick = -100;
+        lastShieldJumpTick = -100;
     }
 
     private static Map<String, Boolean> getSettingsSnapshot() {
@@ -179,6 +191,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
         map.put("aggro", aggroEnabled);
         map.put("cobweb", cobwebEnabled);
         map.put("jumpreset", jumpResetEnabled);
+        map.put("dodgeweb", dodgeWebEnabled);
+        map.put("ankles", anklesEnabled);
         return map;
     }
 
@@ -210,13 +224,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
             case "stun" -> stunEnabled = val;
             case "aggro" -> {
                 aggroEnabled = val;
-                if (!val) {
-                    aggroTicksRemaining = 0;
-                    if (continuousJumpingForAggro) {
-                        continuousJumpingForAggro = false;
-                        sendCommand(client, "player " + botName + " jump");
-                    }
-                    sendCommand(client, "player " + botName + " move");
+                if (!val && continuousJumpingForAggro) {
+                    continuousJumpingForAggro = false;
+                    sendCommand(client, "player " + botName + " jump");
                 }
             }
             case "cobweb" -> {
@@ -229,6 +239,21 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 jumpResetEnabled = val;
                 if (!val) {
                     pendingJumpResetTicks = -1;
+                }
+            }
+            case "dodgeweb" -> {
+                dodgeWebEnabled = val;
+                if (!val && (dodgeMovingLeft || dodgeMovingRight)) {
+                    dodgeMovingLeft = false;
+                    dodgeMovingRight = false;
+                    dodgeMoveTicksRemaining = 0;
+                    sendCommand(client, "player " + botName + " move");
+                }
+            }
+            case "ankles" -> {
+                anklesEnabled = val;
+                if (!val) {
+                    stopAnklesBreaker(client);
                 }
             }
             default -> {
@@ -283,6 +308,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
                     .then(toggleBranch("aggro", val -> setSettingByName("aggro", val, Minecraft.getInstance())))
                     .then(toggleBranch("cobweb", val -> setSettingByName("cobweb", val, Minecraft.getInstance())))
                     .then(toggleBranch("jumpreset", val -> setSettingByName("jumpreset", val, Minecraft.getInstance())))
+                    .then(toggleBranch("dodgeweb", val -> setSettingByName("dodgeweb", val, Minecraft.getInstance())))
+                    .then(toggleBranch("ankles", val -> setSettingByName("ankles", val, Minecraft.getInstance())))
                     .then(ClientCommandManager.literal("name")
                         .then(ClientCommandManager.argument("botname", StringArgumentType.word())
                             .executes(ctx -> {
@@ -375,6 +402,12 @@ public class PvPBotLT4Client implements ClientModInitializer {
             if (foodBuffCooldownTicks > 0) {
                 foodBuffCooldownTicks--;
             }
+            if (dodgeFrontCooldown > 0) {
+                dodgeFrontCooldown--;
+            }
+            if (anklesCooldownTicks > 0) {
+                anklesCooldownTicks--;
+            }
 
             if (strafeTicksRemaining > 0) {
                 strafeTicksRemaining--;
@@ -399,6 +432,31 @@ public class PvPBotLT4Client implements ClientModInitializer {
             boolean botTookDamage = bot.hurtTime > 0 || (prevBotHealth >= 0 && bot.getHealth() < prevBotHealth - 0.01F);
             prevBotHealth = bot.getHealth();
             boolean isBotFalling = !bot.onGround() && bot.getDeltaMovement().y < -0.04;
+
+            if (botTookDamage && anklesTicksRemaining > 0) {
+                stopAnklesBreaker(client);
+            }
+
+            // Aggro setting: purely continuous jumping
+            if (aggroEnabled) {
+                if (!continuousJumpingForAggro) {
+                    continuousJumpingForAggro = true;
+                    sendCommand(client, "player " + botName + " jump continuous");
+                }
+            } else if (continuousJumpingForAggro) {
+                continuousJumpingForAggro = false;
+                sendCommand(client, "player " + botName + " jump");
+            }
+
+            // Dodgeweb setting
+            if (dodgeWebEnabled) {
+                handleDodgeWeb(client, bot, botTookDamage);
+            }
+
+            // Ankles setting (pre-encounter 3-4 blocks away, 2-5 ticks each)
+            if (anklesEnabled) {
+                handleAnklesBreaker(client, bot, opponent, botTookDamage);
+            }
 
             // Jumpreset: 1-3 ticks after getting hit, 60% chance
             if (jumpResetEnabled) {
@@ -461,13 +519,15 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 }
             }
 
-            // Shieldbreak logic
+            // Shieldbreak & bot shielding logic
             if (shieldBreakEnabled) {
                 handleShieldBreakLogic(client, bot, opponent);
             } else if (wasBotShielding) {
                 wasBotShielding = false;
                 sendCommand(client, "effect clear " + botName + " minecraft:slowness");
             }
+
+            handleBotShieldingLogic(client, bot, opponent, botTookDamage);
 
             // Automatic anti-shield when opponent holds food or runs away (not looking at bot)
             if (opponent != null && opponent.isAlive()) {
@@ -519,13 +579,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 onBotHitOpponent(client, bot, hitOpponent, isBotFalling);
             }
 
-            // Aggro hit jump-crit
-            if (aggroEnabled && aggroTicksRemaining > 0 && botTookDamage && (clientTicks - lastAggroHitTick) > 4) {
-                lastAggroHitTick = clientTicks;
-                sendCommand(client, "player " + botName + " jump once");
-                sendCommand(client, "player " + botName + " attack once");
-            }
-
             // Spacing trigger on low-HP hit (<= 4 hearts, opponent has more HP, <= 4 blocks)
             if (spacingEnabled && botTookDamage && cobwebDelayTicks < 0 && !spacingRetreatingWithGapple && spacingCooldownRemaining <= 0) {
                 if (opponent != null && opponent.isAlive() && bot.distanceTo(opponent) <= 4.0 && bot.getHealth() <= 8.0F && opponent.getHealth() > bot.getHealth()) {
@@ -534,18 +587,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
                         spacingCooldownRemaining = SPACING_COOLDOWN_TICKS;
                     }
                 }
-            }
-
-            // Aggro mode tick logic
-            if (aggroEnabled) {
-                handleAggroLogic(client, bot, opponent, isBotFalling);
-            } else if (aggroTicksRemaining > 0) {
-                aggroTicksRemaining = 0;
-                if (continuousJumpingForAggro) {
-                    continuousJumpingForAggro = false;
-                    sendCommand(client, "player " + botName + " jump");
-                }
-                sendCommand(client, "player " + botName + " move");
             }
 
             // Strafe / food chase / runner bunny-hop logic
@@ -559,7 +600,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 return;
             }
 
-            if (spacingRetreatingWithGapple || webJumpLeftActive || superSpacingMode) {
+            if (spacingRetreatingWithGapple || webJumpLeftActive || superSpacingMode || dodgeMovingLeft || dodgeMovingRight || anklesTicksRemaining > 0) {
                 return;
             }
 
@@ -598,6 +639,203 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 sendCommand(client, "player " + botName + " jump");
             }
         });
+    }
+
+    private void handleDodgeWeb(Minecraft client, Player bot, boolean botTookDamage) {
+        Level level = client.level;
+        if (level == null) return;
+
+        Vec3 look = bot.getLookAngle().normalize();
+        Vec3 flatLook = new Vec3(look.x, 0, look.z);
+        if (flatLook.lengthSqr() < 0.001) {
+            flatLook = new Vec3(0, 0, 1);
+        } else {
+            flatLook = flatLook.normalize();
+        }
+        Vec3 flatRight = new Vec3(-flatLook.z, 0, flatLook.x);
+
+        BlockPos base = bot.blockPosition();
+        BlockPos leftPos = BlockPos.containing(bot.getX() - flatRight.x * 1.0, bot.getY(), bot.getZ() - flatRight.z * 1.0);
+        BlockPos rightPos = BlockPos.containing(bot.getX() + flatRight.x * 1.0, bot.getY(), bot.getZ() + flatRight.z * 1.0);
+        BlockPos frontPos = BlockPos.containing(bot.getX() + flatLook.x * 1.0, bot.getY(), bot.getZ() + flatLook.z * 1.0);
+        BlockPos backPos = BlockPos.containing(bot.getX() - flatLook.x * 1.0, bot.getY(), bot.getZ() - flatLook.z * 1.0);
+
+        boolean webLeft = isCobwebAt(level, leftPos) || isCobwebAt(level, leftPos.above());
+        boolean webRight = isCobwebAt(level, rightPos) || isCobwebAt(level, rightPos.above());
+        boolean webFront = isCobwebAt(level, frontPos) || isCobwebAt(level, frontPos.above());
+        boolean webBehind = isCobwebAt(level, backPos) || isCobwebAt(level, backPos.above()) || isCobwebAt(level, base.below());
+
+        if (dodgeMoveTicksRemaining > 0) {
+            dodgeMoveTicksRemaining--;
+            boolean stillWebbedOnSide = (dodgeMovingLeft && webRight) || (dodgeMovingRight && webLeft);
+            if (!stillWebbedOnSide && dodgeMoveTicksRemaining == 0) {
+                dodgeMovingLeft = false;
+                dodgeMovingRight = false;
+                sendCommand(client, "player " + botName + " move");
+            } else if (!stillWebbedOnSide && !webLeft && !webRight) {
+                dodgeMoveTicksRemaining = 0;
+                dodgeMovingLeft = false;
+                dodgeMovingRight = false;
+                sendCommand(client, "player " + botName + " move");
+            }
+        }
+
+        // Cobweb 1 block on left -> move right for 2-5 ticks or until not touching cobweb
+        if (webLeft && !dodgeMovingRight) {
+            dodgeMovingRight = true;
+            dodgeMovingLeft = false;
+            dodgeMoveTicksRemaining = randomRange(2, 5);
+            sendCommand(client, "player " + botName + " move right");
+        }
+
+        // Cobweb 1 block on right -> move left for 2-5 ticks or until not touching cobweb
+        if (webRight && !dodgeMovingLeft) {
+            dodgeMovingLeft = true;
+            dodgeMovingRight = false;
+            dodgeMoveTicksRemaining = randomRange(2, 5);
+            sendCommand(client, "player " + botName + " move left");
+        }
+
+        // Cobweb in front -> jump once
+        if (webFront && dodgeFrontCooldown <= 0) {
+            dodgeFrontCooldown = 8;
+            sendCommand(client, "player " + botName + " jump once");
+        }
+
+        // Cobweb behind -> jump once (jump reset) whenever bot gets hit
+        if (webBehind && botTookDamage) {
+            sendCommand(client, "player " + botName + " jump once");
+        }
+    }
+
+    private void handleAnklesBreaker(Minecraft client, Player bot, Player opponent, boolean botTookDamage) {
+        if (botTookDamage) {
+            stopAnklesBreaker(client);
+            return;
+        }
+
+        if (anklesTicksRemaining > 0) {
+            anklesTicksRemaining--;
+            if (anklesTicksRemaining == 0) {
+                anklesMoveDir = null;
+                sendCommand(client, "player " + botName + " move");
+            }
+            return;
+        }
+
+        if (anklesCooldownTicks > 0 || opponent == null || !opponent.isAlive()) {
+            return;
+        }
+
+        double dist = bot.distanceTo(opponent);
+        if (dist >= 3.0 && dist <= 4.0 && RANDOM.nextInt(5) == 0) {
+            String[] dirs = {"move left", "move right", "move forward", "move backward"};
+            anklesMoveDir = dirs[RANDOM.nextInt(dirs.length)];
+            anklesTicksRemaining = randomRange(2, 5);
+            anklesCooldownTicks = randomRange(10, 18);
+            sendCommand(client, "player " + botName + " " + anklesMoveDir);
+        }
+    }
+
+    private void handleBotShieldingLogic(Minecraft client, Player bot, Player opponent, boolean botTookDamage) {
+        boolean hasOffhandShield = bot.getOffhandItem().is(Items.SHIELD) || bot.getOffhandItem().getItem() instanceof ShieldItem;
+        if (!hasOffhandShield) {
+            if (botForcedShieldActive) {
+                stopBotForcedShield(client);
+            }
+            return;
+        }
+
+        boolean oppHoldingWeapon = opponent != null && opponent.isAlive() && isWeaponItem(opponent.getMainHandItem());
+        boolean oppLookingAtBot = opponent != null && isLookingAt(opponent, bot);
+        boolean oppRunningOutOfVision = opponent != null && !oppLookingAtBot && opponent.getDeltaMovement().horizontalDistanceSqr() > 0.008;
+
+        if (!oppHoldingWeapon || oppRunningOutOfVision) {
+            if (botForcedShieldActive) {
+                stopBotForcedShield(client);
+            }
+            return;
+        }
+
+        if (botForcedShieldActive) {
+            botShieldHoldTicks--;
+
+            // If hit while shielding, use once to counter-attack and immediately continue shielding
+            if (botTookDamage) {
+                sendCommand(client, "player " + botName + " use once");
+                sendCommand(client, "player " + botName + " use continuous");
+            }
+
+            // 40% chance to jump once while shielding, adapting to stop jumping if webbed while shielding
+            boolean botWebbed = isBotWebbed(client, bot);
+            if (!botWebbed && (clientTicks - lastShieldJumpTick) >= 10 && RANDOM.nextFloat() < 0.40F) {
+                lastShieldJumpTick = clientTicks;
+                sendCommand(client, "player " + botName + " jump once");
+            }
+
+            if (botShieldHoldTicks <= 0) {
+                stopBotForcedShield(client);
+            }
+            return;
+        }
+
+        // 2.8 - 3.4 blocks away: 30% chance to hold shield for 3.5s (70 ticks)
+        double dist = bot.distanceTo(opponent);
+        if (dist >= 2.8 && dist <= 3.4 && RANDOM.nextFloat() < 0.30F) {
+            startBotForcedShield(client, bot, 70);
+        }
+    }
+
+    private void startBotForcedShield(Minecraft client, Player bot, int holdTicks) {
+        equipPreferredShieldWeapon(client, bot);
+        botForcedShieldActive = true;
+        botShieldHoldTicks = Math.max(botShieldHoldTicks, holdTicks);
+        sendCommand(client, "player " + botName + " use continuous");
+    }
+
+    private void stopBotForcedShield(Minecraft client) {
+        if (botForcedShieldActive) {
+            botForcedShieldActive = false;
+            botShieldHoldTicks = 0;
+            sendCommand(client, "player " + botName + " stop");
+        }
+    }
+
+    private void equipPreferredShieldWeapon(Minecraft client, Player bot) {
+        // Prefer sword first, then axe; if neither in hotbar, leave/fist
+        for (int i = 0; i < 9; i++) {
+            ItemStack stack = bot.getInventory().getItem(i);
+            if (!stack.isEmpty() && stack.is(ItemTags.SWORDS)) {
+                sendCommand(client, "player " + botName + " hotbar " + (i + 1));
+                return;
+            }
+        }
+        for (int i = 0; i < 9; i++) {
+            ItemStack stack = bot.getInventory().getItem(i);
+            if (!stack.isEmpty() && (stack.getItem() instanceof AxeItem || stack.is(ItemTags.AXES))) {
+                sendCommand(client, "player " + botName + " hotbar " + (i + 1));
+                return;
+            }
+        }
+    }
+
+    private boolean isWeaponItem(ItemStack stack) {
+        if (stack.isEmpty()) return false;
+        return stack.is(ItemTags.SWORDS)
+            || stack.is(ItemTags.AXES)
+            || stack.getItem() instanceof MaceItem
+            || stack.getItem() instanceof TridentItem;
+    }
+
+    private boolean isCobwebAt(Level level, BlockPos pos) {
+        return level.getBlockState(pos).is(Blocks.COBWEB);
+    }
+
+    private boolean isBotWebbed(Minecraft client, Player bot) {
+        Level level = client.level;
+        if (level == null) return false;
+        BlockPos pos = bot.blockPosition();
+        return isCobwebAt(level, pos) || isCobwebAt(level, pos.above()) || isCobwebAt(level, pos.below());
     }
 
     private void handleAutomaticFoodBuffs(Minecraft client, Player bot) {
@@ -762,19 +1000,20 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        boolean anyShielding = (opponent != null && opponent.isAlive() && opponent.isBlocking());
-        if (!anyShielding && client.level != null) {
+        // Shieldbreak ONLY 3.1 blocks or nearer
+        boolean opponentShieldingClose = (opponent != null && opponent.isAlive() && opponent.isBlocking() && bot.distanceTo(opponent) <= 3.1);
+        if (!opponentShieldingClose && client.level != null) {
             for (Player other : client.level.getEntitiesOfClass(
                 Player.class,
-                bot.getBoundingBox().inflate(4.5),
-                p -> p != bot && !isBotEntity(p) && p.isBlocking()
+                bot.getBoundingBox().inflate(3.1),
+                p -> p != bot && !isBotEntity(p) && p.isBlocking() && bot.distanceTo(p) <= 3.1
             )) {
-                anyShielding = true;
+                opponentShieldingClose = true;
                 break;
             }
         }
 
-        if (anyShielding && (clientTicks - lastShieldBreakTick) >= 2) {
+        if (opponentShieldingClose && (clientTicks - lastShieldBreakTick) >= 2) {
             lastShieldBreakTick = clientTicks;
             sendCommand(client, "player " + botName + " hotbar 3");
             sendCommand(client, "player " + botName + " attack once");
@@ -784,72 +1023,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
                     pendingStunWeb = true;
                 }
             }
-        }
-    }
-
-    private void handleAggroLogic(Minecraft client, Player bot, Player opponent, boolean isBotFalling) {
-        if (aggroTicksRemaining <= 0) {
-            if (continuousJumpingForAggro) {
-                continuousJumpingForAggro = false;
-                sendCommand(client, "player " + botName + " jump");
-            }
-
-            if (aggroCooldownTicks > 0) {
-                aggroCooldownTicks--;
-                return;
-            }
-
-            boolean opponentLow = opponent != null && opponent.getHealth() <= 10.0F;
-            boolean opponentAggressive = opponent != null && (opponent.swinging || isAllowedStrafeHand(opponent));
-            int chanceBound = (opponentLow || opponentAggressive) ? 25 : 65;
-
-            if (RANDOM.nextInt(chanceBound) == 0) {
-                aggroTicksRemaining = randomRange(60, 120);
-                aggroCooldownTicks = randomRange(100, 180);
-                aggroStrafeRight = RANDOM.nextBoolean();
-                continuousJumpingForAggro = true;
-                sendCommand(client, "player " + botName + " jump continuous");
-            } else {
-                aggroCooldownTicks = 10;
-            }
-            return;
-        }
-
-        aggroTicksRemaining--;
-
-        if (!continuousJumpingForAggro) {
-            continuousJumpingForAggro = true;
-            sendCommand(client, "player " + botName + " jump continuous");
-        }
-
-        boolean opponentLow = opponent != null && opponent.getHealth() <= 8.0F;
-        boolean opponentRunningAway = opponent != null
-            && bot.distanceTo(opponent) >= 4.0
-            && bot.distanceTo(opponent) <= 10.0
-            && !isLookingAt(opponent, bot);
-
-        if (opponentLow || opponentRunningAway) {
-            sendCommand(client, "player " + botName + " move");
-        } else if ((clientTicks - lastAggroMoveTick) >= 2) {
-            lastAggroMoveTick = clientTicks;
-            if (RANDOM.nextInt(8) == 0) {
-                aggroStrafeRight = !aggroStrafeRight;
-            }
-            sendCommand(client, "player " + botName + (aggroStrafeRight ? " move right" : " move left"));
-        }
-
-        if (!isBotFalling) {
-            sendCommand(client, "player " + botName + " attack");
-        } else if (opponent != null && opponent.isAlive() && bot.distanceTo(opponent) <= 3.7 && (clientTicks - lastAggroHitTick) >= 5) {
-            lastAggroHitTick = clientTicks;
-            sendCommand(client, "player " + botName + " unsprint");
-            sendCommand(client, "player " + botName + " attack once");
-        }
-
-        if (aggroTicksRemaining == 0) {
-            continuousJumpingForAggro = false;
-            sendCommand(client, "player " + botName + " jump");
-            sendCommand(client, "player " + botName + " move");
         }
     }
 
@@ -910,8 +1083,17 @@ public class PvPBotLT4Client implements ClientModInitializer {
     }
 
     private void onBotHitOpponent(Minecraft client, Player bot, Player opponent, boolean isBotFalling) {
+        double dist = bot.distanceTo(opponent);
+
+        // Shielding on hit: <= 2.3 blocks -> 70% chance for 1s (20 ticks); 2.5 - 3.0 blocks -> 8 ticks
+        if (dist <= 2.3 && RANDOM.nextFloat() < 0.70F) {
+            startBotForcedShield(client, bot, 20);
+        } else if (dist >= 2.5 && dist <= 3.0 && RANDOM.nextFloat() < 0.45F) {
+            startBotForcedShield(client, bot, 8);
+        }
+
         botHitCounter++;
-        if (cobwebEnabled && botHitCounter >= nextHitwebThreshold && pendingHitwebTicks < 0 && bot.distanceTo(opponent) <= 4.0) {
+        if (cobwebEnabled && botHitCounter >= nextHitwebThreshold && pendingHitwebTicks < 0 && dist <= 4.0) {
             botHitCounter = 0;
             nextHitwebThreshold = randomRange(4, 9);
             if (canUseCobwebByConservation(CobwebType.HITWEB)) {
@@ -926,9 +1108,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             sendCommand(client, "player " + botName + " attack once");
         }
 
-        if (aggroEnabled && aggroTicksRemaining > 0 && (clientTicks - lastAggroHitTick) > 4) {
-            lastAggroHitTick = clientTicks;
-            sendCommand(client, "player " + botName + " jump once");
+        if (aggroEnabled && (clientTicks - lastBotSwingTick) >= 0) {
             sendCommand(client, "player " + botName + " attack once");
         }
 
@@ -1143,6 +1323,16 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 sendCommand(client, "player " + botName + " jump once");
                 pendingStrafeStopCommand = "player " + botName + " unsneak";
                 strafeTicksRemaining = randomRange(2, 4);
+            }
+        }
+    }
+
+    private static void stopAnklesBreaker(Minecraft client) {
+        if (anklesTicksRemaining > 0 || anklesMoveDir != null) {
+            anklesTicksRemaining = 0;
+            anklesMoveDir = null;
+            if (client != null && client.player != null) {
+                sendCommand(client, "player " + botName + " move");
             }
         }
     }
