@@ -8,6 +8,9 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
@@ -26,6 +29,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
@@ -39,6 +43,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static boolean stunEnabled = false;
     private static boolean aggroEnabled = false;
     private static boolean cobwebEnabled = false;
+    private static boolean jumpResetEnabled = false;
 
     private static String botName = "Bot";
     private static UUID lockedOpponentUuid = null;
@@ -64,6 +69,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
     // Cobweb, hitweb & stunweb state
     private static final Map<Integer, Integer> trackedCobwebSlots = new HashMap<>();
+    private static int fallbackCobwebCount = 64;
     private static int estimatedOpponentCobwebs = 64;
     private static int cobwebCooldownTicks = 0;
     private static int botHitCounter = 0;
@@ -73,14 +79,14 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static boolean pendingStunWeb = false;
     private static boolean prevOpponentOnGround = true;
 
-    // Shieldbreak (3-tick axe hotbar spam + attack once after 2nd tick) & stun state
+    // Shieldbreak & stun state
     private static boolean wasBotShielding = false;
-    private static int shieldBreakHotbarTicksLeft = 0;
-    private static int shieldBreakAxeSlot = -1;
-    private static int shieldBreakAttackTickCounter = -1;
     private static int lastShieldBreakTick = -100;
     private static int stunFollowUpTicks = -1;
     private static int lastShieldFlashTick = -100;
+
+    // Jumpreset state (1-3 ticks after getting hit, 60% chance)
+    private static int pendingJumpResetTicks = -1;
 
     // Food buff trigger tracking
     private static boolean wasHoldingGapples = false;
@@ -132,13 +138,11 @@ public class PvPBotLT4Client implements ClientModInitializer {
             sendCommand(client, "player " + botName + " move");
         }
         wasBotShielding = false;
-        shieldBreakHotbarTicksLeft = 0;
-        shieldBreakAxeSlot = -1;
-        shieldBreakAttackTickCounter = -1;
         spacingRetreatingWithGapple = false;
         gappleRetreatTicks = 0;
         cobwebDelayTicks = -1;
         stunFollowUpTicks = -1;
+        pendingJumpResetTicks = -1;
         pendingHitwebTicks = -1;
         pendingStunWeb = false;
         wasHoldingGapples = false;
@@ -150,6 +154,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         aggroCooldownTicks = 80;
         lockedOpponentUuid = null;
         trackedCobwebSlots.clear();
+        fallbackCobwebCount = 64;
         estimatedOpponentCobwebs = 64;
         botHitCounter = 0;
         nextHitwebThreshold = randomRange(4, 9);
@@ -164,59 +169,127 @@ public class PvPBotLT4Client implements ClientModInitializer {
         lastAggroHitTick = -100;
     }
 
+    private static Map<String, Boolean> getSettingsSnapshot() {
+        Map<String, Boolean> map = new LinkedHashMap<>();
+        map.put("strafe", strafeEnabled);
+        map.put("crit", critEnabled);
+        map.put("spacing", spacingEnabled);
+        map.put("shieldbreak", shieldBreakEnabled);
+        map.put("stun", stunEnabled);
+        map.put("aggro", aggroEnabled);
+        map.put("cobweb", cobwebEnabled);
+        map.put("jumpreset", jumpResetEnabled);
+        return map;
+    }
+
+    private static void setSettingByName(String key, boolean val, Minecraft client) {
+        switch (key) {
+            case "strafe" -> {
+                strafeEnabled = val;
+                if (!val) {
+                    cancelStrafe(client);
+                    stopContinuousJump(client);
+                }
+            }
+            case "crit" -> critEnabled = val;
+            case "spacing" -> {
+                spacingEnabled = val;
+                if (!val && spacingRetreatingWithGapple) {
+                    spacingRetreatingWithGapple = false;
+                    sendCommand(client, "player " + botName + " use");
+                    sendCommand(client, "player " + botName + " move");
+                }
+            }
+            case "shieldbreak" -> {
+                shieldBreakEnabled = val;
+                if (!val && wasBotShielding) {
+                    wasBotShielding = false;
+                    sendCommand(client, "effect clear " + botName + " minecraft:slowness");
+                }
+            }
+            case "stun" -> stunEnabled = val;
+            case "aggro" -> {
+                aggroEnabled = val;
+                if (!val) {
+                    aggroTicksRemaining = 0;
+                    if (continuousJumpingForAggro) {
+                        continuousJumpingForAggro = false;
+                        sendCommand(client, "player " + botName + " jump");
+                    }
+                    sendCommand(client, "player " + botName + " move");
+                }
+            }
+            case "cobweb" -> {
+                cobwebEnabled = val;
+                if (!val) {
+                    clearWebCombatStates(client);
+                }
+            }
+            case "jumpreset" -> {
+                jumpResetEnabled = val;
+                if (!val) {
+                    pendingJumpResetTicks = -1;
+                }
+            }
+            default -> {
+            }
+        }
+    }
+
     private void registerCommands() {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
             dispatcher.register(
                 ClientCommandManager.literal("bot")
-                    .then(toggleBranch("strafe", val -> {
-                        strafeEnabled = val;
-                        if (!val) {
-                            cancelStrafe(Minecraft.getInstance());
-                            stopContinuousJump(Minecraft.getInstance());
-                        }
-                    }))
-                    .then(toggleBranch("crit", val -> critEnabled = val))
-                    .then(toggleBranch("spacing", val -> {
-                        spacingEnabled = val;
-                        if (!val && spacingRetreatingWithGapple) {
-                            spacingRetreatingWithGapple = false;
-                            sendCommand(Minecraft.getInstance(), "player " + botName + " use");
-                            sendCommand(Minecraft.getInstance(), "player " + botName + " move");
-                        }
-                    }))
-                    .then(toggleBranch("shieldbreak", val -> {
-                        shieldBreakEnabled = val;
-                        shieldBreakHotbarTicksLeft = 0;
-                        shieldBreakAttackTickCounter = -1;
-                        if (!val && wasBotShielding) {
-                            wasBotShielding = false;
-                            sendCommand(Minecraft.getInstance(), "effect clear " + botName + " minecraft:slowness");
-                        }
-                    }))
-                    .then(toggleBranch("stun", val -> stunEnabled = val))
-                    .then(toggleBranch("aggro", val -> {
-                        aggroEnabled = val;
-                        if (!val) {
-                            aggroTicksRemaining = 0;
-                            if (continuousJumpingForAggro) {
-                                continuousJumpingForAggro = false;
-                                sendCommand(Minecraft.getInstance(), "player " + botName + " jump");
+                    .then(ClientCommandManager.literal("enable")
+                        .then(ClientCommandManager.literal("all")
+                            .executes(ctx -> {
+                                Minecraft mc = Minecraft.getInstance();
+                                for (String key : getSettingsSnapshot().keySet()) {
+                                    setSettingByName(key, true, mc);
+                                }
+                                ctx.getSource().sendFeedback(Component.literal(
+                                    "§8[§bBot§8] §aAll settings ENABLED §8(Target: §f" + botName + "§8)"
+                                ));
+                                return 1;
+                            })
+                        )
+                    )
+                    .then(ClientCommandManager.literal("list")
+                        .executes(ctx -> {
+                            ctx.getSource().sendFeedback(Component.literal(
+                                "§8[§bBot§8] §7Settings for §f" + botName + "§7:"
+                            ));
+                            for (Map.Entry<String, Boolean> entry : getSettingsSnapshot().entrySet()) {
+                                String status = entry.getValue() ? "§atrue" : "§cfalse";
+                                ctx.getSource().sendFeedback(Component.literal(
+                                    "  §7- §f" + entry.getKey() + "§7: " + status
+                                ));
                             }
-                            sendCommand(Minecraft.getInstance(), "player " + botName + " move");
-                        }
-                    }))
-                    .then(toggleBranch("cobweb", val -> {
-                        cobwebEnabled = val;
-                        if (!val) {
-                            clearWebCombatStates(Minecraft.getInstance());
-                        }
-                    }))
+                            return 1;
+                        })
+                        .then(ClientCommandManager.literal("gui")
+                            .executes(ctx -> {
+                                Minecraft mc = Minecraft.getInstance();
+                                mc.execute(() -> mc.setScreen(new BotSettingsScreen()));
+                                return 1;
+                            })
+                        )
+                    )
+                    .then(toggleBranch("strafe", val -> setSettingByName("strafe", val, Minecraft.getInstance())))
+                    .then(toggleBranch("crit", val -> setSettingByName("crit", val, Minecraft.getInstance())))
+                    .then(toggleBranch("spacing", val -> setSettingByName("spacing", val, Minecraft.getInstance())))
+                    .then(toggleBranch("shieldbreak", val -> setSettingByName("shieldbreak", val, Minecraft.getInstance())))
+                    .then(toggleBranch("stun", val -> setSettingByName("stun", val, Minecraft.getInstance())))
+                    .then(toggleBranch("aggro", val -> setSettingByName("aggro", val, Minecraft.getInstance())))
+                    .then(toggleBranch("cobweb", val -> setSettingByName("cobweb", val, Minecraft.getInstance())))
+                    .then(toggleBranch("jumpreset", val -> setSettingByName("jumpreset", val, Minecraft.getInstance())))
                     .then(ClientCommandManager.literal("name")
                         .then(ClientCommandManager.argument("botname", StringArgumentType.word())
                             .executes(ctx -> {
                                 botName = StringArgumentType.getString(ctx, "botname");
                                 lockedOpponentUuid = null;
                                 trackedCobwebSlots.clear();
+                                fallbackCobwebCount = 64;
                                 estimatedOpponentCobwebs = 64;
                                 botHitCounter = 0;
                                 prevBotHealth = -1.0F;
@@ -327,8 +400,20 @@ public class PvPBotLT4Client implements ClientModInitializer {
             prevBotHealth = bot.getHealth();
             boolean isBotFalling = !bot.onGround() && bot.getDeltaMovement().y < -0.04;
 
-            // Advance 3-tick axe hotbar spam & attack once after the 2nd tick
-            tickShieldBreakSequence(client);
+            // Jumpreset: 1-3 ticks after getting hit, 60% chance
+            if (jumpResetEnabled) {
+                if (botTookDamage && pendingJumpResetTicks < 0 && RANDOM.nextFloat() < 0.60F) {
+                    pendingJumpResetTicks = randomRange(1, 3);
+                }
+                if (pendingJumpResetTicks > 0) {
+                    pendingJumpResetTicks--;
+                    if (pendingJumpResetTicks == 0) {
+                        sendCommand(client, "player " + botName + " jump once");
+                    }
+                }
+            } else {
+                pendingJumpResetTicks = -1;
+            }
 
             // Stun follow-up attack (1-3 ticks after breaking shield with axe) + stunweb
             if (stunFollowUpTicks > 0) {
@@ -382,6 +467,17 @@ public class PvPBotLT4Client implements ClientModInitializer {
             } else if (wasBotShielding) {
                 wasBotShielding = false;
                 sendCommand(client, "effect clear " + botName + " minecraft:slowness");
+            }
+
+            // Automatic anti-shield when opponent holds food or runs away (not looking at bot)
+            if (opponent != null && opponent.isAlive()) {
+                boolean oppHoldingFood = isHoldingFood(opponent);
+                boolean oppRunningAway = !isLookingAt(opponent, bot)
+                    && opponent.getDeltaMovement().horizontalDistanceSqr() > 0.008;
+
+                if (oppHoldingFood || oppRunningAway) {
+                    sendCommand(client, "player " + botName + " use");
+                }
             }
 
             // Detect opponent jumping toward bot for predicted jump cobweb (<= 4 blocks)
@@ -513,7 +609,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 wasHoldingGapples = true;
                 wasHoldingOtherFood = false;
                 foodBuffCooldownTicks = 20;
-                // Resistance 2 for 1s, Regeneration 2 for 2s, Saturation 255 for 1s
                 sendCommand(client, "effect give " + botName + " minecraft:resistance 1 1 true");
                 sendCommand(client, "effect give " + botName + " minecraft:regeneration 2 1 true");
                 sendCommand(client, "effect give " + botName + " minecraft:saturation 1 254 true");
@@ -526,36 +621,12 @@ public class PvPBotLT4Client implements ClientModInitializer {
             if (!wasHoldingOtherFood && foodBuffCooldownTicks <= 0) {
                 wasHoldingOtherFood = true;
                 foodBuffCooldownTicks = 20;
-                // Saturation 255 for 1s, Regeneration 2 for 3s, Resistance 1 for 1s
                 sendCommand(client, "effect give " + botName + " minecraft:saturation 1 254 true");
                 sendCommand(client, "effect give " + botName + " minecraft:regeneration 3 1 true");
                 sendCommand(client, "effect give " + botName + " minecraft:resistance 1 0 true");
             }
         } else {
             wasHoldingOtherFood = false;
-        }
-    }
-
-    private void tickShieldBreakSequence(Minecraft client) {
-        if (shieldBreakHotbarTicksLeft > 0 && shieldBreakAxeSlot > 0) {
-            sendCommand(client, "player " + botName + " hotbar " + shieldBreakAxeSlot);
-            shieldBreakHotbarTicksLeft--;
-            if (shieldBreakHotbarTicksLeft == 0) {
-                shieldBreakAxeSlot = -1;
-            }
-        }
-
-        if (shieldBreakAttackTickCounter > 0) {
-            shieldBreakAttackTickCounter--;
-            if (shieldBreakAttackTickCounter == 0 && shieldBreakEnabled) {
-                sendCommand(client, "player " + botName + " attack once");
-                if (stunEnabled) {
-                    stunFollowUpTicks = randomRange(1, 3);
-                    if (cobwebEnabled) {
-                        pendingStunWeb = true;
-                    }
-                }
-            }
         }
     }
 
@@ -629,7 +700,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
     }
 
     private boolean canUseCobwebByConservation(CobwebType type) {
-        int botWebs = getTotalTrackedCobwebs();
+        int botWebs = getEffectiveCobwebCount();
         if (botWebs <= 0) {
             return false;
         }
@@ -653,11 +724,10 @@ public class PvPBotLT4Client implements ClientModInitializer {
         if (client.level == null || bot.distanceToSqr(Vec3.atCenterOf(targetPos)) > 16.0) {
             return;
         }
-        if (!hasAnyCobweb(bot) || !canUseCobwebByConservation(type)) {
+        if (!canUseCobwebByConservation(type)) {
             return;
         }
 
-        // Must replace air and must have a non-air block under it (never float mid-air)
         if (!client.level.getBlockState(targetPos).isAir() || client.level.getBlockState(targetPos.below()).isAir()) {
             return;
         }
@@ -694,32 +764,30 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        // Only detect locked opponent shielding within 4 blocks while bot isn't shielding
-        if (!isShielding && opponent != null && opponent.isAlive() && opponent.isBlocking()) {
-            if (bot.distanceTo(opponent) <= 4.0 && shieldBreakAttackTickCounter < 0 && (clientTicks - lastShieldBreakTick) > 8) {
-                int axeSlot = resolveAxeHotbarSlot(bot);
-                lastShieldBreakTick = clientTicks;
-                shieldBreakAxeSlot = axeSlot;
-                shieldBreakHotbarTicksLeft = 3; // Spam hotbar <axeSlot> for 3 ticks
-                shieldBreakAttackTickCounter = 3; // Attack once after the 2nd tick (on tick 3 while holding axe)
+        // Direct shieldbreak: detect opponent shielding -> hotbar 3 + attack once
+        boolean anyShielding = (opponent != null && opponent.isAlive() && opponent.isBlocking());
+        if (!anyShielding && client.level != null) {
+            for (Player other : client.level.getEntitiesOfClass(
+                Player.class,
+                bot.getBoundingBox().inflate(4.5),
+                p -> p != bot && !isBotEntity(p) && p.isBlocking()
+            )) {
+                anyShielding = true;
+                break;
             }
         }
-    }
 
-    private int resolveAxeHotbarSlot(Player bot) {
-        for (int i = 0; i < 9; i++) {
-            ItemStack stack = bot.getInventory().getItem(i);
-            if (!stack.isEmpty() && (stack.getItem() instanceof AxeItem || stack.is(ItemTags.AXES))) {
-                return i + 1;
+        if (anyShielding && (clientTicks - lastShieldBreakTick) >= 2) {
+            lastShieldBreakTick = clientTicks;
+            sendCommand(client, "player " + botName + " hotbar 3");
+            sendCommand(client, "player " + botName + " attack once");
+            if (stunEnabled) {
+                stunFollowUpTicks = randomRange(1, 3);
+                if (cobwebEnabled) {
+                    pendingStunWeb = true;
+                }
             }
         }
-        for (int i = 0; i < bot.getInventory().getContainerSize(); i++) {
-            ItemStack stack = bot.getInventory().getItem(i);
-            if (!stack.isEmpty() && (stack.getItem() instanceof AxeItem || stack.is(ItemTags.AXES))) {
-                return (i % 9) + 1;
-            }
-        }
-        return 3;
     }
 
     private void handleAggroLogic(Minecraft client, Player bot, Player opponent, boolean isBotFalling) {
@@ -789,7 +857,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
     }
 
     private void executeCobwebAndGappleRetreat(Minecraft client, Player bot, Player opponent) {
-        if (!hasAnyCobweb(bot) || opponent == null || !opponent.isAlive() || bot.distanceTo(opponent) > 4.0) {
+        if (opponent == null || !opponent.isAlive() || bot.distanceTo(opponent) > 4.0) {
             return;
         }
 
@@ -849,7 +917,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         if (cobwebEnabled && botHitCounter >= nextHitwebThreshold && pendingHitwebTicks < 0 && bot.distanceTo(opponent) <= 4.0) {
             botHitCounter = 0;
             nextHitwebThreshold = randomRange(4, 9);
-            if (canUseCobwebByConservation(CobwebType.HITWEB) && hasAnyCobweb(bot)) {
+            if (canUseCobwebByConservation(CobwebType.HITWEB)) {
                 pendingHitwebTicks = randomRange(3, 6);
                 pendingHitwebBehindDown = RANDOM.nextBoolean();
             }
@@ -882,44 +950,35 @@ public class PvPBotLT4Client implements ClientModInitializer {
     }
 
     private void scanBotHotbarCobwebs(Player bot) {
+        boolean foundVisibleWeb = false;
+        int visibleTotal = 0;
         for (int i = 0; i < 9; i++) {
             ItemStack stack = bot.getInventory().getItem(i);
             if (!stack.isEmpty() && stack.is(Items.COBWEB)) {
+                foundVisibleWeb = true;
                 trackedCobwebSlots.put(i + 1, stack.getCount());
+                visibleTotal += stack.getCount();
             }
+        }
+        if (foundVisibleWeb) {
+            fallbackCobwebCount = visibleTotal;
         }
     }
 
-    private int getTotalTrackedCobwebs() {
-        int total = 0;
+    private int getEffectiveCobwebCount() {
+        int tracked = 0;
         for (int count : trackedCobwebSlots.values()) {
-            total += Math.max(0, count);
+            tracked += Math.max(0, count);
         }
-        return total;
-    }
-
-    private boolean hasAnyCobweb(Player bot) {
-        for (int i = 0; i < 9; i++) {
-            if (bot.getInventory().getItem(i).is(Items.COBWEB)) {
-                return true;
-            }
+        if (tracked > 0) {
+            return tracked;
         }
-        return getTotalTrackedCobwebs() > 0;
+        return fallbackCobwebCount;
     }
 
     private int consumeOneCobweb(Player bot) {
-        for (int i = 0; i < 9; i++) {
-            ItemStack stack = bot.getInventory().getItem(i);
-            if (!stack.isEmpty() && stack.is(Items.COBWEB)) {
-                int slot = i + 1;
-                int nextCount = Math.max(0, stack.getCount() - 1);
-                if (nextCount == 0) {
-                    trackedCobwebSlots.remove(slot);
-                } else {
-                    trackedCobwebSlots.put(slot, nextCount);
-                }
-                return slot;
-            }
+        if (getEffectiveCobwebCount() <= 0) {
+            return -1;
         }
 
         for (Map.Entry<Integer, Integer> entry : trackedCobwebSlots.entrySet()) {
@@ -930,10 +989,19 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 } else {
                     entry.setValue(next);
                 }
+                fallbackCobwebCount = Math.max(0, fallbackCobwebCount - 1);
                 return entry.getKey();
             }
         }
-        return -1;
+
+        fallbackCobwebCount = Math.max(0, fallbackCobwebCount - 1);
+        for (int i = 0; i < 9; i++) {
+            ItemStack stack = bot.getInventory().getItem(i);
+            if (!stack.isEmpty() && stack.is(Items.COBWEB)) {
+                return i + 1;
+            }
+        }
+        return 4;
     }
 
     private int findHotbarSlot(Player bot, java.util.function.Predicate<ItemStack> matcher) {
@@ -1128,5 +1196,46 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
     private int randomRange(int min, int max) {
         return RANDOM.nextInt((max - min) + 1) + min;
+    }
+
+    private static class BotSettingsScreen extends Screen {
+
+        protected BotSettingsScreen() {
+            super(Component.literal("Bot Combat Settings"));
+        }
+
+        @Override
+        protected void init() {
+            Map<String, Boolean> snapshot = getSettingsSnapshot();
+            int y = 40;
+            for (Map.Entry<String, Boolean> entry : snapshot.entrySet()) {
+                String key = entry.getKey();
+                boolean state = entry.getValue();
+                Component label = Component.literal(key + " : " + (state ? "§atrue" : "§cfalse"));
+                this.addRenderableWidget(
+                    Button.builder(label, btn -> {
+                        boolean next = !getSettingsSnapshot().getOrDefault(key, false);
+                        setSettingByName(key, next, Minecraft.getInstance());
+                        btn.setMessage(Component.literal(key + " : " + (next ? "§atrue" : "§cfalse")));
+                    })
+                    .bounds(this.width / 2 - 100, y, 200, 20)
+                    .build()
+                );
+                y += 24;
+            }
+        }
+
+        @Override
+        public void render(GuiGraphics guiGraphics, int mouseX, int mouseY, float partialTick) {
+            this.renderBackground(guiGraphics, mouseX, mouseY, partialTick);
+            guiGraphics.drawCenteredString(this.font, this.title, this.width / 2, 16, 0xFFFFFF);
+            guiGraphics.drawCenteredString(this.font, Component.literal("Target Bot: " + botName), this.width / 2, 28, 0xAAAAAA);
+            super.render(guiGraphics, mouseX, mouseY, partialTick);
+        }
+
+        @Override
+        public boolean isPauseScreen() {
+            return false;
+        }
     }
 }
