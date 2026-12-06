@@ -1,12 +1,9 @@
 package com.jerinex.pvpbot.client;
 
-import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
-import com.mojang.brigadier.suggestion.SuggestionProvider;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
-import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
@@ -31,13 +28,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static String pendingStopCommand = null;
     private static final Random RANDOM = new Random();
 
-    private static final SuggestionProvider<FabricClientCommandSource> BOOL_SUGGESTIONS =
-        (context, builder) -> {
-            builder.suggest("true");
-            builder.suggest("false");
-            return builder.buildFuture();
-        };
-
     @Override
     public void onInitializeClient() {
         registerCommands();
@@ -53,28 +43,34 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private void registerCommands() {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
             dispatcher.register(
-                ClientCommandManager.literal("pvpbot")
+                ClientCommandManager.literal("bot")
                     .then(ClientCommandManager.literal("strafe")
-                        .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
-                            .suggests(BOOL_SUGGESTIONS)
+                        .then(ClientCommandManager.literal("true")
                             .executes(ctx -> {
-                                strafeEnabled = BoolArgumentType.getBool(ctx, "enabled");
-                                if (!strafeEnabled) {
-                                    cancelStrafe(ctx.getSource().getClient());
-                                }
+                                strafeEnabled = true;
                                 ctx.getSource().sendFeedback(Component.literal(
-                                    "§8[§bPvPBot§8] §7Strafe: " + (strafeEnabled ? "§aENABLED" : "§cDISABLED")
+                                    "§8[§bBot§8] §7Strafe: §aENABLED"
+                                ));
+                                return 1;
+                            })
+                        )
+                        .then(ClientCommandManager.literal("false")
+                            .executes(ctx -> {
+                                strafeEnabled = false;
+                                cancelStrafe(ctx.getSource().getClient());
+                                ctx.getSource().sendFeedback(Component.literal(
+                                    "§8[§bBot§8] §7Strafe: §cDISABLED"
                                 ));
                                 return 1;
                             })
                         )
                     )
-                    .then(ClientCommandManager.literal("bot")
-                        .then(ClientCommandManager.argument("name", StringArgumentType.word())
+                    .then(ClientCommandManager.literal("name")
+                        .then(ClientCommandManager.argument("botname", StringArgumentType.word())
                             .executes(ctx -> {
-                                botName = StringArgumentType.getString(ctx, "name");
+                                botName = StringArgumentType.getString(ctx, "botname");
                                 ctx.getSource().sendFeedback(Component.literal(
-                                    "§8[§bPvPBot§8] §7Bot target: §f" + botName
+                                    "§8[§bBot§8] §7Bot target: §f" + botName
                                 ));
                                 return 1;
                             })
@@ -118,7 +114,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
             return true;
         }
         var info = client.getConnection().getPlayerInfo(player.getUUID());
-        // If there is no player list entry or it's a real account player, treat as real player
         return info != null && !player.getName().getString().equalsIgnoreCase(botName);
     }
 
