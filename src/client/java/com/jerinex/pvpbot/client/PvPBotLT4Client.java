@@ -14,6 +14,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.MaceItem;
@@ -23,13 +24,11 @@ import java.util.Random;
 
 public class PvPBotLT4Client implements ClientModInitializer {
 
-    private static boolean lt4Enabled = false;
-    private static boolean debugMessages = true;
+    private static boolean strafeEnabled = false;
     private static String botName = "Bot";
 
     private static int ticksRemaining = 0;
     private static String pendingStopCommand = null;
-    private static boolean announcedJoin = false;
     private static final Random RANDOM = new Random();
 
     private static final SuggestionProvider<FabricClientCommandSource> BOOL_SUGGESTIONS =
@@ -42,90 +41,52 @@ public class PvPBotLT4Client implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         registerCommands();
-        registerJoinNotice();
+        registerDisconnectCleanup();
         registerHitListener();
         registerTickTimer();
     }
 
-    private void registerJoinNotice() {
-        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
-            if (!announcedJoin && client.player != null) {
-                announcedJoin = true;
-                client.player.displayClientMessage(
-                    Component.literal("§8[§bLT4§8] §7Add-on loaded. Use §f/lt4 true §7or §f/lt4 bot <name>§7."),
-                    false
-                );
-            }
-        });
-
-        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
-            announcedJoin = false;
-            cancelActiveStrafe(client);
-        });
+    private void registerDisconnectCleanup() {
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> cancelStrafe(client));
     }
 
     private void registerCommands() {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
             dispatcher.register(
-                ClientCommandManager.literal("lt4")
-                    // /lt4 <true|false>
-                    .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
-                        .suggests(BOOL_SUGGESTIONS)
-                        .executes(ctx -> {
-                            lt4Enabled = BoolArgumentType.getBool(ctx, "enabled");
-                            if (!lt4Enabled) {
-                                cancelActiveStrafe(ctx.getSource().getClient());
-                            }
-                            ctx.getSource().sendFeedback(Component.literal(
-                                "§8[§bLT4§8] §7Mode: " + (lt4Enabled ? "§aENABLED" : "§cDISABLED")
-                            ));
-                            return 1;
-                        })
+                ClientCommandManager.literal("pvpbot")
+                    .then(ClientCommandManager.literal("strafe")
+                        .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
+                            .suggests(BOOL_SUGGESTIONS)
+                            .executes(ctx -> {
+                                strafeEnabled = BoolArgumentType.getBool(ctx, "enabled");
+                                if (!strafeEnabled) {
+                                    cancelStrafe(ctx.getSource().getClient());
+                                }
+                                ctx.getSource().sendFeedback(Component.literal(
+                                    "§8[§bPvPBot§8] §7Strafe: " + (strafeEnabled ? "§aENABLED" : "§cDISABLED")
+                                ));
+                                return 1;
+                            })
+                        )
                     )
-                    // /lt4 bot <name>
                     .then(ClientCommandManager.literal("bot")
                         .then(ClientCommandManager.argument("name", StringArgumentType.word())
                             .executes(ctx -> {
                                 botName = StringArgumentType.getString(ctx, "name");
                                 ctx.getSource().sendFeedback(Component.literal(
-                                    "§8[§bLT4§8] §7Target bot: §f" + botName
+                                    "§8[§bPvPBot§8] §7Bot target: §f" + botName
                                 ));
                                 return 1;
                             })
                         )
                     )
-                    // /lt4 debug <true|false>
-                    .then(ClientCommandManager.literal("debug")
-                        .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
-                            .suggests(BOOL_SUGGESTIONS)
-                            .executes(ctx -> {
-                                debugMessages = BoolArgumentType.getBool(ctx, "enabled");
-                                ctx.getSource().sendFeedback(Component.literal(
-                                    "§8[§bLT4§8] §7Debug chat: " + (debugMessages ? "§aON" : "§cOFF")
-                                ));
-                                return 1;
-                            })
-                        )
-                    )
-                    // /lt4 status
-                    .executes(ctx -> {
-                        ctx.getSource().sendFeedback(Component.literal(
-                            "§8[§bLT4§8] §7Mode: " + (lt4Enabled ? "§aENABLED" : "§cDISABLED")
-                            + " §8| §7Bot: §f" + botName
-                        ));
-                        return 1;
-                    })
             );
         });
     }
 
     private void registerHitListener() {
         AttackEntityCallback.EVENT.register((player, level, hand, target, hitResult) -> {
-            if (!level.isClientSide() || !lt4Enabled) {
-                return InteractionResult.PASS;
-            }
-
-            if (!(target instanceof Player opponent)) {
+            if (!level.isClientSide() || !strafeEnabled) {
                 return InteractionResult.PASS;
             }
 
@@ -133,13 +94,43 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 return InteractionResult.PASS;
             }
 
-            if (!isHoldingWeapon(opponent)) {
+            // Never trigger on real players (including yourself)
+            if (isRealPlayer(target)) {
                 return InteractionResult.PASS;
             }
 
-            triggerRandomStrafe();
+            // Only trigger if the target is holding a weapon so eating/healing keeps full aggro
+            if (target instanceof Player targetPlayer && !isHoldingWeapon(targetPlayer)) {
+                return InteractionResult.PASS;
+            }
+
+            triggerStrafe();
             return InteractionResult.PASS;
         });
+    }
+
+    private boolean isRealPlayer(Entity entity) {
+        if (!(entity instanceof Player player)) {
+            return false;
+        }
+        Minecraft client = Minecraft.getInstance();
+        if (client.getConnection() == null) {
+            return true;
+        }
+        var info = client.getConnection().getPlayerInfo(player.getUUID());
+        // If there is no player list entry or it's a real account player, treat as real player
+        return info != null && !player.getName().getString().equalsIgnoreCase(botName);
+    }
+
+    private boolean isHoldingWeapon(Player target) {
+        ItemStack mainHand = target.getMainHandItem();
+        if (mainHand.isEmpty()) {
+            return false;
+        }
+        return mainHand.is(ItemTags.SWORDS)
+            || mainHand.is(ItemTags.AXES)
+            || mainHand.getItem() instanceof MaceItem
+            || mainHand.getItem() instanceof TridentItem;
     }
 
     private void registerTickTimer() {
@@ -156,63 +147,43 @@ public class PvPBotLT4Client implements ClientModInitializer {
         });
     }
 
-    private boolean isHoldingWeapon(Player opponent) {
-        ItemStack mainHand = opponent.getMainHandItem();
-        if (mainHand.isEmpty()) {
-            return false;
-        }
-        return mainHand.is(ItemTags.SWORDS)
-            || mainHand.is(ItemTags.AXES)
-            || mainHand.getItem() instanceof MaceItem
-            || mainHand.getItem() instanceof TridentItem;
-    }
-
-    private void triggerRandomStrafe() {
+    private void triggerStrafe() {
         Minecraft client = Minecraft.getInstance();
         if (client.player == null) return;
 
-        int choice = RANDOM.nextInt(5);
+        int roll = RANDOM.nextInt(5);
 
-        switch (choice) {
+        switch (roll) {
             case 0 -> {
-                int ticks = randomRange(2, 5);
                 sendCommand(client, "herobot " + botName + " move left");
                 pendingStopCommand = "herobot " + botName + " move";
-                ticksRemaining = ticks;
-                notifyDebug(client, "Strafe LEFT (" + ticks + "t)");
+                ticksRemaining = randomRange(2, 5);
             }
             case 1 -> {
-                int ticks = randomRange(2, 5);
                 sendCommand(client, "herobot " + botName + " move right");
                 pendingStopCommand = "herobot " + botName + " move";
-                ticksRemaining = ticks;
-                notifyDebug(client, "Strafe RIGHT (" + ticks + "t)");
+                ticksRemaining = randomRange(2, 5);
             }
             case 2 -> {
                 sendCommand(client, "herobot " + botName + " jump");
                 pendingStopCommand = null;
                 ticksRemaining = 0;
-                notifyDebug(client, "JUMP");
             }
             case 3 -> {
-                int ticks = randomRange(2, 4);
                 sendCommand(client, "herobot " + botName + " move back");
                 pendingStopCommand = "herobot " + botName + " move";
-                ticksRemaining = ticks;
-                notifyDebug(client, "Strafe BACK (" + ticks + "t)");
+                ticksRemaining = randomRange(2, 4);
             }
             case 4 -> {
-                int ticks = randomRange(2, 4);
                 sendCommand(client, "herobot " + botName + " sneak true");
                 sendCommand(client, "herobot " + botName + " jump");
                 pendingStopCommand = "herobot " + botName + " sneak false";
-                ticksRemaining = ticks;
-                notifyDebug(client, "SNEAK + JUMP (" + ticks + "t)");
+                ticksRemaining = randomRange(2, 4);
             }
         }
     }
 
-    private void cancelActiveStrafe(Minecraft client) {
+    private void cancelStrafe(Minecraft client) {
         if (pendingStopCommand != null && client != null && client.player != null) {
             sendCommand(client, pendingStopCommand);
         }
@@ -223,15 +194,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private void sendCommand(Minecraft client, String commandWithoutSlash) {
         if (client.getConnection() != null) {
             client.getConnection().sendCommand(commandWithoutSlash);
-        }
-    }
-
-    private void notifyDebug(Minecraft client, String text) {
-        if (debugMessages && client.player != null) {
-            client.player.displayClientMessage(
-                Component.literal("§8[§bLT4§8] §7" + text),
-                true
-            );
         }
     }
 
