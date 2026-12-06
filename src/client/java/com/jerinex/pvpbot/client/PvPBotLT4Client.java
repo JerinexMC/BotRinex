@@ -12,6 +12,7 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
@@ -54,6 +55,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static boolean blocksEnabled = false;
     private static boolean jumpCopyEnabled = false;
     private static boolean hitSelectEnabled = false;
+    private static boolean headWebbingEnabled = false;
 
     private static String botName = "Bot";
     private static UUID lockedOpponentUuid = null;
@@ -66,6 +68,14 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static int hitSelectWindowRemaining = 0;
     private static boolean hitSelectHoldingAttack = false;
     private static final Set<UUID> hitSelectSeenOpponents = new HashSet<>();
+
+    // Headwebbing cooldown (3s = 60 ticks)
+    private static final int HEADWEBBING_COOLDOWN_TICKS = 60;
+    private static int headWebbingCooldownRemaining = 0;
+    private static float prevOpponentHealth = -1.0F;
+
+    // Anti-spam guard right after placing a cobweb
+    private static int postCobwebAttackSuppressTicks = 0;
 
     // Strafe timer
     private static int strafeTicksRemaining = 0;
@@ -92,9 +102,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static int pendingCounterCobTicks = -1;
     private static int pendingWindChargeUseTick = -1;
 
-    // Automatic head-water cobweb escape (100% when touching web + bucket/water_bucket in inv, 10-24t delay, 1.3s = 26t cleanup, 6s = 120t cooldown)
-    private static final int WATER_ESCAPE_COOLDOWN_TICKS = 120;
-    private static final int WATER_CLEANUP_TICKS = 26; // 1.3 seconds
+    // Automatic head-water cobweb escape (100% when touching web, 10-20t delay, 1.3s = 26t cleanup, 5s = 100t cooldown)
+    private static final int WATER_ESCAPE_COOLDOWN_TICKS = 100;
+    private static final int WATER_CLEANUP_TICKS = 26;
     private static int waterEscapeCooldownRemaining = 0;
     private static int pendingWaterSpawnTicks = -1;
     private static BlockPos activeWaterHeadPos = null;
@@ -147,7 +157,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static int stunFollowUpTicks = -1;
     private static int lastShieldJumpTick = -100;
 
-    // Jumpreset state (1-3 ticks after getting hit, 60% chance)
+    // Jumpreset state (1-3 ticks after getting hit)
     private static int pendingJumpResetTicks = -1;
 
     // Food buff trigger tracking
@@ -166,7 +176,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
         PREDICT_JUMP,
         HITWEB,
         STUNWEB,
-        SPACING_LOW_HP
+        SPACING_LOW_HP,
+        HEADWEBBING
     }
 
     @Override
@@ -193,6 +204,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
         hitSelectWindowRemaining = 0;
         hitSelectHoldingAttack = false;
         hitSelectSeenOpponents.clear();
+        headWebbingCooldownRemaining = 0;
+        prevOpponentHealth = -1.0F;
+        postCobwebAttackSuppressTicks = 0;
         dodgeMoveTicksRemaining = 0;
         dodgeMovingLeft = false;
         dodgeMovingRight = false;
@@ -261,6 +275,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         map.put("blocks", blocksEnabled);
         map.put("jumpcopy", jumpCopyEnabled);
         map.put("hitselect", hitSelectEnabled);
+        map.put("headwebbing", headWebbingEnabled);
         return map;
     }
 
@@ -340,6 +355,12 @@ public class PvPBotLT4Client implements ClientModInitializer {
                     hitSelectWindowRemaining = 0;
                 }
             }
+            case "headwebbing" -> {
+                headWebbingEnabled = val;
+                if (!val) {
+                    headWebbingCooldownRemaining = 0;
+                }
+            }
             default -> {
             }
         }
@@ -397,6 +418,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                     .then(toggleBranch("blocks", val -> setSettingByName("blocks", val, Minecraft.getInstance())))
                     .then(toggleBranch("jumpcopy", val -> setSettingByName("jumpcopy", val, Minecraft.getInstance())))
                     .then(toggleBranch("hitselect", val -> setSettingByName("hitselect", val, Minecraft.getInstance())))
+                    .then(toggleBranch("headwebbing", val -> setSettingByName("headwebbing", val, Minecraft.getInstance())))
                     .then(ClientCommandManager.literal("name")
                         .then(ClientCommandManager.argument("botname", StringArgumentType.word())
                             .executes(ctx -> {
@@ -405,6 +427,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
                                 hitSelectSeenOpponents.clear();
                                 hitSelectHoldingAttack = false;
                                 hitSelectWindowRemaining = 0;
+                                headWebbingCooldownRemaining = 0;
+                                prevOpponentHealth = -1.0F;
+                                postCobwebAttackSuppressTicks = 0;
                                 trackedCobwebSlots.clear();
                                 fallbackCobwebCount = 64;
                                 estimatedOpponentCobwebs = 64;
@@ -498,6 +523,12 @@ public class PvPBotLT4Client implements ClientModInitializer {
             if (hitSelectCooldownRemaining > 0) {
                 hitSelectCooldownRemaining--;
             }
+            if (headWebbingCooldownRemaining > 0) {
+                headWebbingCooldownRemaining--;
+            }
+            if (postCobwebAttackSuppressTicks > 0) {
+                postCobwebAttackSuppressTicks--;
+            }
             if (foodBuffCooldownTicks > 0) {
                 foodBuffCooldownTicks--;
             }
@@ -541,12 +572,32 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
             boolean botTookDamage = bot.hurtTime > 0 || (prevBotHealth >= 0 && bot.getHealth() < prevBotHealth - 0.01F);
             prevBotHealth = bot.getHealth();
+
+            boolean oppTookDamage = false;
+            if (opponent != null && opponent.isAlive()) {
+                oppTookDamage = opponent.hurtTime > 0 || (prevOpponentHealth >= 0 && opponent.getHealth() < prevOpponentHealth - 0.01F);
+                prevOpponentHealth = opponent.getHealth();
+            } else {
+                prevOpponentHealth = -1.0F;
+            }
+
             boolean isBotFalling = !bot.onGround() && bot.getDeltaMovement().y < -0.04;
             boolean botTouchingCobweb = isEntityTouchingAnyCobweb(client.level, bot);
+            boolean oppTouchingCobweb = opponent != null && opponent.isAlive() && isEntityTouchingAnyCobweb(client.level, opponent);
+            boolean oppHeadWebbed = opponent != null && opponent.isAlive() && isOpponentHeadWebbed(client.level, opponent);
+
+            // Prevent stray attack spam when bot is in a web or right after webbing
+            suppressAttackWhileWebbed(client, botTouchingCobweb, oppTouchingCobweb);
 
             // Universal rule: whenever bot is touching cobweb, never jump
             if (botTouchingCobweb) {
                 sendCommand(client, "player " + botName + " jump");
+            }
+
+            // Look upon opponent feet whenever opponent's head is inside a cobweb (within 3.2 blocks)
+            if (oppHeadWebbed && bot.distanceTo(opponent) <= 3.2) {
+                String oppName = opponent.getName().getString();
+                sendCommand(client, "player " + botName + " look upon " + oppName + " feet");
             }
 
             tickSpeedBoost(client);
@@ -558,8 +609,16 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 stopAnklesBreaker(client);
             }
 
+            // Headwebbing: triggers when opponent gets hit, bot <= 4 blocks, bot not holding food, 3s cooldown
+            if (headWebbingEnabled && oppTookDamage && headWebbingCooldownRemaining <= 0
+                && opponent != null && opponent.isAlive()
+                && bot.distanceTo(opponent) <= 4.0
+                && !isHoldingFood(bot)) {
+                tryHeadWebbing(client, bot, opponent);
+            }
+
             // Hitselect logic (5-10 blocks first encounter, 60% chance, 10s cooldown, 2s hit window)
-            handleHitSelectLogic(client, bot, opponent, botTookDamage);
+            handleHitSelectLogic(client, bot, opponent, botTookDamage, botTouchingCobweb || oppTouchingCobweb);
 
             // Jumpcopy logic (opponent not on ground & <= 2.3 blocks -> jump once always)
             if (jumpCopyEnabled && !botTouchingCobweb && opponent != null && opponent.isAlive()) {
@@ -600,9 +659,10 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 handleBlocksLogic(client, bot, opponent);
             }
 
-            // Jumpreset: 1-3 ticks after getting hit, 60% chance
+            // Jumpreset: 1-3 ticks after getting hit; 50% when <= 5 HP, else 60%
             if (jumpResetEnabled) {
-                if (botTookDamage && pendingJumpResetTicks < 0 && RANDOM.nextFloat() < 0.60F) {
+                float chance = bot.getHealth() <= 5.0F ? 0.50F : 0.60F;
+                if (botTookDamage && pendingJumpResetTicks < 0 && RANDOM.nextFloat() < chance) {
                     pendingJumpResetTicks = randomRange(1, 3);
                 }
                 if (pendingJumpResetTicks > 0) {
@@ -620,7 +680,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             if (stunFollowUpTicks > 0) {
                 stunFollowUpTicks--;
                 if (stunFollowUpTicks == 0) {
-                    if (stunEnabled && !hitSelectHoldingAttack) {
+                    if (stunEnabled && !hitSelectHoldingAttack && canAttackSafely(botTouchingCobweb, oppTouchingCobweb)) {
                         unshieldBeforeAttack(client, bot);
                         sendCommand(client, "player " + botName + " attack once");
                     }
@@ -671,7 +731,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 sendCommand(client, "effect clear " + botName + " minecraft:slowness");
             }
 
-            boolean oppTouchingCobweb = opponent != null && opponent.isAlive() && isEntityTouchingAnyCobweb(client.level, opponent);
             if (oppTouchingCobweb) {
                 sendCommand(client, "player " + botName + " use");
                 maintainCobwebDistance(client, bot, opponent);
@@ -709,8 +768,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 handleOpponentOnCobweb(client, bot, opponent, botTouchingCobweb);
             }
 
-            // Falling crit mode
-            if (critEnabled && isBotFalling && !hitSelectHoldingAttack) {
+            // Falling crit mode (disabled while webbed or right after webbing to prevent spam)
+            if (critEnabled && isBotFalling && !hitSelectHoldingAttack && canAttackSafely(botTouchingCobweb, oppTouchingCobweb)) {
                 sendCommand(client, "player " + botName + " unsprint");
                 if (opponent != null && opponent.isAlive() && bot.distanceTo(opponent) <= 3.7 && (clientTicks - lastCritHitTick) >= 5) {
                     lastCritHitTick = clientTicks;
@@ -724,7 +783,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
             if (hitOpponent != null) {
                 lockedOpponentUuid = hitOpponent.getUUID();
                 opponent = hitOpponent;
-                onBotHitOpponent(client, bot, hitOpponent, isBotFalling, botTouchingCobweb);
+                boolean hitOppWebbed = isEntityTouchingAnyCobweb(client.level, hitOpponent);
+                onBotHitOpponent(client, bot, hitOpponent, isBotFalling, botTouchingCobweb, hitOppWebbed);
             }
 
             // Spacing trigger on low-HP hit (<= 4 hearts, opponent has more HP, 2.5-4 blocks)
@@ -797,6 +857,79 @@ public class PvPBotLT4Client implements ClientModInitializer {
         });
     }
 
+    private boolean canAttackSafely(boolean botTouchingCobweb, boolean oppTouchingCobweb) {
+        return !botTouchingCobweb && !oppTouchingCobweb && postCobwebAttackSuppressTicks <= 0;
+    }
+
+    private void suppressAttackWhileWebbed(Minecraft client, boolean botTouchingCobweb, boolean oppTouchingCobweb) {
+        if (botTouchingCobweb || oppTouchingCobweb || postCobwebAttackSuppressTicks > 0) {
+            if (hitSelectHoldingAttack) {
+                hitSelectHoldingAttack = false;
+                hitSelectWindowRemaining = 0;
+            }
+            sendCommand(client, "player " + botName + " attack");
+        }
+    }
+
+    private boolean isOpponentHeadWebbed(Level level, Player opponent) {
+        if (level == null || opponent == null) return false;
+        BlockPos headPos = opponent.blockPosition().above();
+        return level.getBlockState(headPos).is(Blocks.COBWEB)
+            || level.getBlockState(BlockPos.containing(opponent.getX(), opponent.getEyeY(), opponent.getZ())).is(Blocks.COBWEB);
+    }
+
+    private boolean hasWallOrCeilingSupport(Level level, BlockPos pos) {
+        if (level == null || pos == null) return false;
+        if (!level.getBlockState(pos.above()).isAir()) {
+            return true;
+        }
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            if (!level.getBlockState(pos.relative(dir)).isAir()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isOpponentCollidingWallOrCorner(Level level, Player opponent) {
+        if (level == null || opponent == null) return false;
+        if (opponent.horizontalCollision) {
+            return true;
+        }
+        BlockPos feet = opponent.blockPosition();
+        BlockPos head = feet.above();
+        int solidSides = 0;
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            if (!level.getBlockState(feet.relative(dir)).isAir() || !level.getBlockState(head.relative(dir)).isAir()) {
+                solidSides++;
+            }
+        }
+        return solidSides >= 1;
+    }
+
+    private void tryHeadWebbing(Minecraft client, Player bot, Player opponent) {
+        Level level = client.level;
+        if (level == null || opponent == null || !opponent.isAlive()) return;
+        if (bot.distanceTo(opponent) > 4.0 || isHoldingFood(bot)) return;
+        if (!isOpponentCollidingWallOrCorner(level, opponent)) return;
+
+        BlockPos headPos = opponent.blockPosition().above();
+        if (!level.getBlockState(headPos).isAir()) return;
+        if (!hasWallOrCeilingSupport(level, headPos)) return;
+        if (!isSafeCobwebPos(bot, headPos)) return;
+
+        int webSlot = consumeOneCobweb(bot);
+        if (webSlot == -1) return;
+
+        headWebbingCooldownRemaining = HEADWEBBING_COOLDOWN_TICKS;
+        cobwebCooldownTicks = Math.max(cobwebCooldownTicks, 30);
+        postCobwebAttackSuppressTicks = 8;
+
+        sendCommand(client, "player " + botName + " hotbar " + webSlot);
+        sendCommand(client, "setblock " + headPos.getX() + " " + headPos.getY() + " " + headPos.getZ() + " minecraft:cobweb replace");
+        sendCommand(client, "playsound minecraft:block.cobweb.place block @a " + headPos.getX() + " " + headPos.getY() + " " + headPos.getZ() + " 1.0 1.0");
+    }
+
     private boolean isInCobwebRange(Player bot, Player opponent) {
         if (bot == null || opponent == null || !opponent.isAlive()) {
             return false;
@@ -811,14 +944,14 @@ public class PvPBotLT4Client implements ClientModInitializer {
         if (Math.abs(pos.getX() - botPos.getX()) <= 1 && Math.abs(pos.getZ() - botPos.getZ()) <= 1) {
             return false;
         }
-        if (bot.distanceToSqr(Vec3.atCenterOf(pos)) < 4.84) { // < 2.2 blocks
+        if (bot.distanceToSqr(Vec3.atCenterOf(pos)) < 4.84) {
             return false;
         }
         return true;
     }
 
-    private void handleHitSelectLogic(Minecraft client, Player bot, Player opponent, boolean botTookDamage) {
-        if (!hitSelectEnabled) {
+    private void handleHitSelectLogic(Minecraft client, Player bot, Player opponent, boolean botTookDamage, boolean anyWebbed) {
+        if (!hitSelectEnabled || anyWebbed || postCobwebAttackSuppressTicks > 0) {
             hitSelectHoldingAttack = false;
             hitSelectWindowRemaining = 0;
             return;
@@ -976,37 +1109,20 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
     }
 
-    private boolean hasWaterBucketOrBucketInInventory(Player bot) {
-        for (int i = 0; i < bot.getInventory().getContainerSize(); i++) {
-            ItemStack stack = bot.getInventory().getItem(i);
-            if (!stack.isEmpty() && stack.getCount() > 0
-                && (stack.is(Items.WATER_BUCKET) || stack.is(Items.BUCKET))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private void tickBotInCobwebAndWaterEscape(Minecraft client, Player bot, Player opponent, boolean botTouchingCobweb) {
         if (pendingWaterSpawnTicks > 0) {
             pendingWaterSpawnTicks--;
             if (pendingWaterSpawnTicks == 0) {
-                if (!hasWaterBucketOrBucketInInventory(bot)) {
-                    pendingWaterSpawnTicks = -1;
-                } else {
-                    int bucketSlot = findHotbarSlot(bot, stack -> stack.is(Items.WATER_BUCKET) || stack.is(Items.BUCKET));
-                    BlockPos headPos = bot.blockPosition().above();
-                    sendCommand(client, "player " + botName + " look down");
-                    if (bucketSlot != -1) {
-                        sendCommand(client, "player " + botName + " hotbar " + bucketSlot);
-                    }
-                    sendCommand(client, "player " + botName + " attack once");
-                    sendCommand(client, "setblock " + headPos.getX() + " " + headPos.getY() + " " + headPos.getZ() + " minecraft:water replace");
-                    sendCommand(client, "playsound minecraft:item.bucket.empty block @a " + headPos.getX() + " " + headPos.getY() + " " + headPos.getZ() + " 1.0 1.0");
-                    activeWaterHeadPos = headPos;
-                    waterCleanupTicks = WATER_CLEANUP_TICKS; // 1.3s = 26 ticks
-                    waterEscapeCooldownRemaining = WATER_ESCAPE_COOLDOWN_TICKS;
+                BlockPos headPos = bot.blockPosition().above();
+                int bucketSlot = findHotbarSlot(bot, stack -> stack.is(Items.WATER_BUCKET) || stack.is(Items.BUCKET));
+                if (bucketSlot != -1) {
+                    sendCommand(client, "player " + botName + " hotbar " + bucketSlot);
                 }
+                sendCommand(client, "setblock " + headPos.getX() + " " + headPos.getY() + " " + headPos.getZ() + " minecraft:water replace");
+                sendCommand(client, "playsound minecraft:item.bucket.empty block @a " + headPos.getX() + " " + headPos.getY() + " " + headPos.getZ() + " 1.0 1.0");
+                activeWaterHeadPos = headPos;
+                waterCleanupTicks = WATER_CLEANUP_TICKS;
+                waterEscapeCooldownRemaining = WATER_ESCAPE_COOLDOWN_TICKS;
             }
         }
 
@@ -1022,8 +1138,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
 
         if (botTouchingCobweb) {
-            if (pendingWaterSpawnTicks < 0 && waterEscapeCooldownRemaining <= 0 && hasWaterBucketOrBucketInInventory(bot)) {
-                pendingWaterSpawnTicks = randomRange(10, 24);
+            if (pendingWaterSpawnTicks < 0 && waterEscapeCooldownRemaining <= 0) {
+                pendingWaterSpawnTicks = randomRange(10, 20);
             }
 
             if (webCounterCooldownRemaining <= 0 && pendingCounterCobTicks < 0 && pendingWindChargeUseTick < 0
@@ -1568,7 +1684,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
 
         if (botWebs <= 15) {
-            return type == CobwebType.STUNWEB || type == CobwebType.HITWEB;
+            return type == CobwebType.STUNWEB || type == CobwebType.HITWEB || type == CobwebType.HEADWEBBING;
         }
 
         if (botWebs <= 30) {
@@ -1601,6 +1717,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
 
         cobwebCooldownTicks = randomRange(40, 100);
+        postCobwebAttackSuppressTicks = 8;
         sendCommand(client, "player " + botName + " hotbar " + webSlot);
         sendCommand(client, "setblock " + targetPos.getX() + " " + targetPos.getY() + " " + targetPos.getZ() + " minecraft:cobweb replace");
         sendCommand(client, "playsound minecraft:block.cobweb.place block @a " + targetPos.getX() + " " + targetPos.getY() + " " + targetPos.getZ() + " 1.0 1.0");
@@ -1672,6 +1789,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
 
         cobwebCooldownTicks = randomRange(40, 100);
+        postCobwebAttackSuppressTicks = 8;
         sendCommand(client, "player " + botName + " hotbar " + webSlot);
 
         if (!isBotEntity(opponent) && !isRealPlayer(opponent)) {
@@ -1716,7 +1834,14 @@ public class PvPBotLT4Client implements ClientModInitializer {
         return null;
     }
 
-    private void onBotHitOpponent(Minecraft client, Player bot, Player opponent, boolean isBotFalling, boolean botTouchingCobweb) {
+    private void onBotHitOpponent(
+        Minecraft client,
+        Player bot,
+        Player opponent,
+        boolean isBotFalling,
+        boolean botTouchingCobweb,
+        boolean oppTouchingCobweb
+    ) {
         double dist = bot.distanceTo(opponent);
 
         if (dist <= 2.3 && RANDOM.nextFloat() < 0.70F) {
@@ -1735,7 +1860,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        if (critEnabled && isBotFalling && !hitSelectHoldingAttack && (clientTicks - lastCritHitTick) > 4) {
+        if (critEnabled && isBotFalling && !hitSelectHoldingAttack && canAttackSafely(botTouchingCobweb, oppTouchingCobweb) && (clientTicks - lastCritHitTick) > 4) {
             lastCritHitTick = clientTicks;
             unshieldBeforeAttack(client, bot);
             sendCommand(client, "player " + botName + " unsprint");
@@ -2034,7 +2159,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         @Override
         protected void init() {
             Map<String, Boolean> snapshot = getSettingsSnapshot();
-            int y = 40;
+            int y = 34;
             for (Map.Entry<String, Boolean> entry : snapshot.entrySet()) {
                 String key = entry.getKey();
                 boolean state = entry.getValue();
@@ -2045,18 +2170,18 @@ public class PvPBotLT4Client implements ClientModInitializer {
                         setSettingByName(key, next, Minecraft.getInstance());
                         btn.setMessage(Component.literal(key + " : " + (next ? "§atrue" : "§cfalse")));
                     })
-                    .bounds(this.width / 2 - 100, y, 200, 20)
+                    .bounds(this.width / 2 - 100, y, 200, 18)
                     .build()
                 );
-                y += 24;
+                y += 20;
             }
         }
 
         @Override
         public void render(GuiGraphics guiGraphics, int mouseX, int mouseY, float partialTick) {
             this.renderBackground(guiGraphics, mouseX, mouseY, partialTick);
-            guiGraphics.drawCenteredString(this.font, this.title, this.width / 2, 16, 0xFFFFFF);
-            guiGraphics.drawCenteredString(this.font, Component.literal("Target Bot: " + botName), this.width / 2, 28, 0xAAAAAA);
+            guiGraphics.drawCenteredString(this.font, this.title, this.width / 2, 12, 0xFFFFFF);
+            guiGraphics.drawCenteredString(this.font, Component.literal("Target Bot: " + botName), this.width / 2, 22, 0xAAAAAA);
             super.render(guiGraphics, mouseX, mouseY, partialTick);
         }
 
