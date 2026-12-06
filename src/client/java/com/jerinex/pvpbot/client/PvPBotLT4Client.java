@@ -713,10 +713,10 @@ public class PvPBotLT4Client implements ClientModInitializer {
         for (Player p : client.level.getEntitiesOfClass(
             Player.class,
             bot.getBoundingBox().inflate(14.0),
-            other -> other != bot && !isBotEntity(other) && !other.getUUID().equals(client.player.getUUID())
+            candidate -> candidate != bot && !isBotEntity(candidate) && !candidate.getUUID().equals(client.player.getUUID())
         )) {
-            if (other.swinging || (other.hurtTime > 0 && bot.hurtTime > 0)) {
-                aggressiveOpponents.add(other.getUUID());
+            if (p.swinging || (p.hurtTime > 0 && bot.hurtTime > 0)) {
+                aggressiveOpponents.add(p.getUUID());
             }
         }
     }
@@ -832,7 +832,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        // Low HP (<= 4 hearts): 50% chance to place 2 stacked blocks 1 block in front (10s cooldown, <= 4 blocks)
         if (stackedBlockCooldownRemaining <= 0 && dist <= 4.0 && bot.getHealth() <= 8.0F && pendingStackedTopTicks < 0 && RANDOM.nextFloat() < 0.50F) {
             int blockSlot = findPlaceableBlockSlot(bot);
             if (blockSlot != -1) {
