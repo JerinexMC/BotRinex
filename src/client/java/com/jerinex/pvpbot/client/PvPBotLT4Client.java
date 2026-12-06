@@ -736,7 +736,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
 
             if (oppTouchingCobweb) {
-                sendCommand(client, "player " + botName + " use");
+                if (!botTouchingCobweb && opponent != null && bot.distanceTo(opponent) <= 4.0) {
+                    sendCommand(client, "player " + botName + " use");
+                }
                 if (!botTouchingCobweb && postCobwebAttackSuppressTicks <= 0 && !hitSelectHoldingAttack) {
                     sendCommand(client, "player " + botName + " attack continuous");
                 }
