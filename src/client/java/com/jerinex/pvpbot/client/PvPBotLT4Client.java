@@ -106,7 +106,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
     }
 
     private boolean isHoldingWeapon(Player opponent) {
-        ItemStack mainHand = opponent.getMainHandStack();
+        ItemStack mainHand = opponent.getMainHandItem();
         if (mainHand.isEmpty()) {
             return false;
         }
