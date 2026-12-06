@@ -529,7 +529,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             // Spacing trigger on low-HP hit (<= 4 hearts, opponent has more HP, <= 4 blocks)
             if (spacingEnabled && botTookDamage && cobwebDelayTicks < 0 && !spacingRetreatingWithGapple && spacingCooldownRemaining <= 0) {
                 if (opponent != null && opponent.isAlive() && bot.distanceTo(opponent) <= 4.0 && bot.getHealth() <= 8.0F && opponent.getHealth() > bot.getHealth()) {
-                    if (hasAnyCobweb(bot) && canUseCobwebByConservation(CobwebType.SPACING_LOW_HP)) {
+                    if (getEffectiveCobwebCount() > 0 && canUseCobwebByConservation(CobwebType.SPACING_LOW_HP)) {
                         cobwebDelayTicks = 3;
                         spacingCooldownRemaining = SPACING_COOLDOWN_TICKS;
                     }
@@ -716,7 +716,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
         return true;
     }
 
-    // COB routine: look down, equip cobweb, attack once, require target == air and below != air, setblock + sound, -1 cobweb
     private void executeCob(Minecraft client, Player bot, BlockPos targetPos, CobwebType type) {
         if (!cobwebEnabled || cobwebCooldownTicks > 0) {
             return;
@@ -737,7 +736,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             return;
         }
 
-        cobwebCooldownTicks = randomRange(40, 100); // 2 - 5 seconds cooldown
+        cobwebCooldownTicks = randomRange(40, 100);
 
         sendCommand(client, "player " + botName + " look down");
         sendCommand(client, "player " + botName + " hotbar " + webSlot);
@@ -756,7 +755,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
             sendCommand(client, "effect clear " + botName + " minecraft:slowness");
         }
 
-        // Flash drop shield when locked opponent swings within reach while bot is shielding
         if (isShielding && opponent != null && opponent.isAlive() && (clientTicks - lastShieldFlashTick) > 6) {
             if (opponent.swinging && bot.distanceTo(opponent) <= 3.6) {
                 lastShieldFlashTick = clientTicks;
@@ -764,7 +762,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        // Direct shieldbreak: detect opponent shielding -> hotbar 3 + attack once
         boolean anyShielding = (opponent != null && opponent.isAlive() && opponent.isBlocking());
         if (!anyShielding && client.level != null) {
             for (Player other : client.level.getEntitiesOfClass(
@@ -807,7 +804,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             int chanceBound = (opponentLow || opponentAggressive) ? 25 : 65;
 
             if (RANDOM.nextInt(chanceBound) == 0) {
-                aggroTicksRemaining = randomRange(60, 120); // 3 - 6 seconds
+                aggroTicksRemaining = randomRange(60, 120);
                 aggroCooldownTicks = randomRange(100, 180);
                 aggroStrafeRight = RANDOM.nextBoolean();
                 continuousJumpingForAggro = true;
@@ -1150,7 +1147,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
     }
 
-    private void clearWebCombatStates(Minecraft client) {
+    private static void clearWebCombatStates(Minecraft client) {
         if (webJumpLeftActive && client != null && client.player != null) {
             sendCommand(client, "player " + botName + " jump");
             sendCommand(client, "player " + botName + " move");
@@ -1165,7 +1162,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         pendingStunWeb = false;
     }
 
-    private void stopContinuousJump(Minecraft client) {
+    private static void stopContinuousJump(Minecraft client) {
         if (continuousJumpingForFood) {
             continuousJumpingForFood = false;
             if (client != null && client.player != null) {
@@ -1180,7 +1177,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
     }
 
-    private void cancelStrafe(Minecraft client) {
+    private static void cancelStrafe(Minecraft client) {
         if (pendingStrafeStopCommand != null && client != null && client.player != null) {
             sendCommand(client, pendingStrafeStopCommand);
         }
@@ -1188,8 +1185,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
         strafeTicksRemaining = 0;
     }
 
-    private void sendCommand(Minecraft client, String commandWithoutSlash) {
-        if (client.getConnection() != null) {
+    private static void sendCommand(Minecraft client, String commandWithoutSlash) {
+        if (client != null && client.getConnection() != null) {
             client.getConnection().sendCommand(commandWithoutSlash);
         }
     }
