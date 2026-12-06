@@ -2,10 +2,13 @@ package com.jerinex.pvpbot.client;
 
 import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.suggestion.SuggestionProvider;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandSourceStack;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
@@ -21,49 +24,97 @@ import java.util.Random;
 public class PvPBotLT4Client implements ClientModInitializer {
 
     private static boolean lt4Enabled = false;
+    private static boolean debugMessages = true;
     private static String botName = "Bot";
 
     private static int ticksRemaining = 0;
     private static String pendingStopCommand = null;
+    private static boolean announcedJoin = false;
     private static final Random RANDOM = new Random();
+
+    private static final SuggestionProvider<ClientCommandSourceStack> BOOL_SUGGESTIONS =
+        (context, builder) -> {
+            builder.suggest("true");
+            builder.suggest("false");
+            return builder.buildFuture();
+        };
 
     @Override
     public void onInitializeClient() {
         registerCommands();
+        registerJoinNotice();
         registerHitListener();
         registerTickTimer();
     }
 
+    private void registerJoinNotice() {
+        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
+            if (!announcedJoin && client.player != null) {
+                announcedJoin = true;
+                client.player.displayClientMessage(
+                    Component.literal("§8[§bLT4§8] §7Add-on loaded. Use §f/lt4 true §7or §f/lt4 bot <name>§7."),
+                    false
+                );
+            }
+        });
+
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            announcedJoin = false;
+            cancelActiveStrafe(client);
+        });
+    }
+
     private void registerCommands() {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
-            dispatcher.register(ClientCommandManager.literal("pvpbot")
-                // /pvpbot LT4 <true|false>
-                .then(ClientCommandManager.literal("LT4")
+            dispatcher.register(
+                ClientCommandManager.literal("lt4")
+                    // /lt4 <true|false>
                     .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
+                        .suggests(BOOL_SUGGESTIONS)
                         .executes(ctx -> {
                             lt4Enabled = BoolArgumentType.getBool(ctx, "enabled");
                             if (!lt4Enabled) {
                                 cancelActiveStrafe(ctx.getSource().getClient());
                             }
                             ctx.getSource().sendFeedback(Component.literal(
-                                "§8[§bPvPBot§8] §7LT4 Mode: " + (lt4Enabled ? "§aENABLED" : "§cDISABLED")
+                                "§8[§bLT4§8] §7Mode: " + (lt4Enabled ? "§aENABLED" : "§cDISABLED")
                             ));
                             return 1;
                         })
                     )
-                )
-                // /pvpbot bot <botname>
-                .then(ClientCommandManager.literal("bot")
-                    .then(ClientCommandManager.argument("name", StringArgumentType.word())
-                        .executes(ctx -> {
-                            botName = StringArgumentType.getString(ctx, "name");
-                            ctx.getSource().sendFeedback(Component.literal(
-                                "§8[§bPvPBot§8] §7Target HeroBot set to: §f" + botName
-                            ));
-                            return 1;
-                        })
+                    // /lt4 bot <name>
+                    .then(ClientCommandManager.literal("bot")
+                        .then(ClientCommandManager.argument("name", StringArgumentType.word())
+                            .executes(ctx -> {
+                                botName = StringArgumentType.getString(ctx, "name");
+                                ctx.getSource().sendFeedback(Component.literal(
+                                    "§8[§bLT4§8] §7Target bot: §f" + botName
+                                ));
+                                return 1;
+                            })
+                        )
                     )
-                )
+                    // /lt4 debug <true|false>
+                    .then(ClientCommandManager.literal("debug")
+                        .then(ClientCommandManager.argument("enabled", BoolArgumentType.bool())
+                            .suggests(BOOL_SUGGESTIONS)
+                            .executes(ctx -> {
+                                debugMessages = BoolArgumentType.getBool(ctx, "enabled");
+                                ctx.getSource().sendFeedback(Component.literal(
+                                    "§8[§bLT4§8] §7Debug chat: " + (debugMessages ? "§aON" : "§cOFF")
+                                ));
+                                return 1;
+                            })
+                        )
+                    )
+                    // /lt4 status
+                    .executes(ctx -> {
+                        ctx.getSource().sendFeedback(Component.literal(
+                            "§8[§bLT4§8] §7Mode: " + (lt4Enabled ? "§aENABLED" : "§cDISABLED")
+                            + " §8| §7Bot: §f" + botName
+                        ));
+                        return 1;
+                    })
             );
         });
     }
@@ -124,35 +175,39 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
         switch (choice) {
             case 0 -> {
-                // Move left for 2-5 ticks, then stop
+                int ticks = randomRange(2, 5);
                 sendCommand(client, "herobot " + botName + " move left");
                 pendingStopCommand = "herobot " + botName + " move";
-                ticksRemaining = randomRange(2, 5);
+                ticksRemaining = ticks;
+                notifyDebug(client, "Strafe LEFT (" + ticks + "t)");
             }
             case 1 -> {
-                // Move right for 2-5 ticks, then stop
+                int ticks = randomRange(2, 5);
                 sendCommand(client, "herobot " + botName + " move right");
                 pendingStopCommand = "herobot " + botName + " move";
-                ticksRemaining = randomRange(2, 5);
+                ticksRemaining = ticks;
+                notifyDebug(client, "Strafe RIGHT (" + ticks + "t)");
             }
             case 2 -> {
-                // Jump once
                 sendCommand(client, "herobot " + botName + " jump");
                 pendingStopCommand = null;
                 ticksRemaining = 0;
+                notifyDebug(client, "JUMP");
             }
             case 3 -> {
-                // Move backward for 2-4 ticks, then stop
+                int ticks = randomRange(2, 4);
                 sendCommand(client, "herobot " + botName + " move back");
                 pendingStopCommand = "herobot " + botName + " move";
-                ticksRemaining = randomRange(2, 4);
+                ticksRemaining = ticks;
+                notifyDebug(client, "Strafe BACK (" + ticks + "t)");
             }
             case 4 -> {
-                // Sneak + jump for 2-4 ticks, then unsneak
+                int ticks = randomRange(2, 4);
                 sendCommand(client, "herobot " + botName + " sneak true");
                 sendCommand(client, "herobot " + botName + " jump");
                 pendingStopCommand = "herobot " + botName + " sneak false";
-                ticksRemaining = randomRange(2, 4);
+                ticksRemaining = ticks;
+                notifyDebug(client, "SNEAK + JUMP (" + ticks + "t)");
             }
         }
     }
@@ -168,6 +223,15 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private void sendCommand(Minecraft client, String commandWithoutSlash) {
         if (client.getConnection() != null) {
             client.getConnection().sendCommand(commandWithoutSlash);
+        }
+    }
+
+    private void notifyDebug(Minecraft client, String text) {
+        if (debugMessages && client.player != null) {
+            client.player.displayClientMessage(
+                Component.literal("§8[§bLT4§8] §7" + text),
+                true
+            );
         }
     }
 
