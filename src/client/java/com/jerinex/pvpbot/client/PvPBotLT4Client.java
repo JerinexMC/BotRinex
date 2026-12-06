@@ -47,6 +47,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
     // Continuous jump states
     private static boolean continuousJumpingForRunner = false;
     private static boolean continuousJumpingForFood = false;
+    private static boolean continuousJumpingForAggro = false;
 
     // Spacing / low-HP cobweb + gapple retreat state
     private static final int SPACING_COOLDOWN_TICKS = 400; // 20 seconds
@@ -54,10 +55,11 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static int cobwebDelayTicks = -1;
     private static boolean spacingRetreatingWithGapple = false;
     private static int gappleRetreatTicks = 0;
-    private static final Map<Integer, Integer> trackedCobwebSlots = new HashMap<>(); // hotbar 1..9 -> count
+    private static final Map<Integer, Integer> trackedCobwebSlots = new HashMap<>();
 
     // Shieldbreak & stun state
     private static boolean wasBotShielding = false;
+    private static int shieldBreakAttackDelayTicks = -1;
     private static int lastShieldBreakTick = -100;
     private static int stunFollowUpTicks = -1;
     private static int lastShieldFlashTick = -100;
@@ -99,6 +101,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             sendCommand(client, "player " + botName + " move");
         }
         wasBotShielding = false;
+        shieldBreakAttackDelayTicks = -1;
         spacingRetreatingWithGapple = false;
         gappleRetreatTicks = 0;
         cobwebDelayTicks = -1;
@@ -140,6 +143,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                     }))
                     .then(toggleBranch("shieldbreak", val -> {
                         shieldBreakEnabled = val;
+                        shieldBreakAttackDelayTicks = -1;
                         if (!val && wasBotShielding) {
                             wasBotShielding = false;
                             sendCommand(Minecraft.getInstance(), "effect clear " + botName + " minecraft:slowness");
@@ -148,8 +152,12 @@ public class PvPBotLT4Client implements ClientModInitializer {
                     .then(toggleBranch("stun", val -> stunEnabled = val))
                     .then(toggleBranch("aggro", val -> {
                         aggroEnabled = val;
-                        if (!val && aggroTicksRemaining > 0) {
+                        if (!val) {
                             aggroTicksRemaining = 0;
+                            if (continuousJumpingForAggro) {
+                                continuousJumpingForAggro = false;
+                                sendCommand(Minecraft.getInstance(), "player " + botName + " jump");
+                            }
                             sendCommand(Minecraft.getInstance(), "player " + botName + " move");
                         }
                     }))
@@ -256,6 +264,18 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
             boolean botTookDamage = bot.hurtTime > 0 || (prevBotHealth >= 0 && bot.getHealth() < prevBotHealth - 0.01F);
             prevBotHealth = bot.getHealth();
+            boolean isBotFalling = !bot.onGround() && bot.getDeltaMovement().y < -0.04;
+
+            // 1-tick delayed axe strike after equipping axe for shieldbreak
+            if (shieldBreakAttackDelayTicks > 0) {
+                shieldBreakAttackDelayTicks--;
+                if (shieldBreakAttackDelayTicks == 0 && shieldBreakEnabled) {
+                    sendCommand(client, "player " + botName + " attack once");
+                    if (stunEnabled) {
+                        stunFollowUpTicks = 2;
+                    }
+                }
+            }
 
             // Stun follow-up: 2 ticks after breaking a shield with an axe, attack once
             if (stunFollowUpTicks > 0) {
@@ -293,12 +313,21 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 sendCommand(client, "effect clear " + botName + " minecraft:slowness");
             }
 
+            // Falling crit mode: every hit the bot does while falling is a critical hit
+            if (critEnabled && isBotFalling) {
+                sendCommand(client, "player " + botName + " unsprint");
+                if (opponent != null && opponent.isAlive() && bot.distanceTo(opponent) <= 3.7 && (clientTicks - lastCritHitTick) >= 5) {
+                    lastCritHitTick = clientTicks;
+                    sendCommand(client, "player " + botName + " attack once");
+                }
+            }
+
             // Detect bot landing a hit on locked/nearby opponent
             Player hitOpponent = detectBotHitOpponent(client, bot, opponent);
             if (hitOpponent != null) {
                 lockedOpponentUuid = hitOpponent.getUUID();
                 opponent = hitOpponent;
-                onBotHitOpponent(client, bot, hitOpponent);
+                onBotHitOpponent(client, bot, hitOpponent, isBotFalling);
             }
 
             // Detect bot taking a hit during aggro for jump-per-hit crit chain
@@ -320,9 +349,13 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
             // Aggro mode tick logic
             if (aggroEnabled) {
-                handleAggroLogic(client, bot, opponent);
+                handleAggroLogic(client, bot, opponent, isBotFalling);
             } else if (aggroTicksRemaining > 0) {
                 aggroTicksRemaining = 0;
+                if (continuousJumpingForAggro) {
+                    continuousJumpingForAggro = false;
+                    sendCommand(client, "player " + botName + " jump");
+                }
                 sendCommand(client, "player " + botName + " move");
             }
 
@@ -388,38 +421,34 @@ public class PvPBotLT4Client implements ClientModInitializer {
             sendCommand(client, "effect clear " + botName + " minecraft:slowness");
         }
 
-        // If bot is shielding and a player swings nearby, flash-drop shield once
-        if (isShielding && client.level != null && (clientTicks - lastShieldFlashTick) > 6) {
-            boolean attackedShield = !client.level.getEntitiesOfClass(
-                Player.class,
-                bot.getBoundingBox().inflate(3.6),
-                p -> p != bot && !isBotEntity(p) && p.swinging
-            ).isEmpty();
-
-            if (attackedShield) {
+        // If bot is shielding and its locked opponent swings within reach, flash-drop shield once
+        if (isShielding && opponent != null && opponent.isAlive() && (clientTicks - lastShieldFlashTick) > 6) {
+            if (opponent.swinging && bot.distanceTo(opponent) <= 3.6) {
                 lastShieldFlashTick = clientTicks;
                 sendCommand(client, "player " + botName + " use once");
             }
         }
 
-        // Only break opponent shield when bot is NOT shielding
+        // Only detect the locked opponent shielding within 4 blocks while bot isn't shielding
         if (!isShielding && opponent != null && opponent.isAlive() && opponent.isBlocking()) {
-            if (bot.distanceTo(opponent) <= 4.2 && (clientTicks - lastShieldBreakTick) > 8) {
+            if (bot.distanceTo(opponent) <= 4.0 && shieldBreakAttackDelayTicks < 0 && (clientTicks - lastShieldBreakTick) > 8) {
                 int axeSlot = findHotbarSlot(bot, stack -> stack.getItem() instanceof AxeItem || stack.is(ItemTags.AXES));
                 if (axeSlot != -1) {
                     lastShieldBreakTick = clientTicks;
                     sendCommand(client, "player " + botName + " hotbar " + axeSlot);
-                    sendCommand(client, "player " + botName + " attack once");
-                    if (stunEnabled) {
-                        stunFollowUpTicks = 2;
-                    }
+                    shieldBreakAttackDelayTicks = 1; // Attack once 1 tick later
                 }
             }
         }
     }
 
-    private void handleAggroLogic(Minecraft client, Player bot, Player opponent) {
+    private void handleAggroLogic(Minecraft client, Player bot, Player opponent, boolean isBotFalling) {
         if (aggroTicksRemaining <= 0) {
+            if (continuousJumpingForAggro) {
+                continuousJumpingForAggro = false;
+                sendCommand(client, "player " + botName + " jump");
+            }
+
             if (aggroCooldownTicks > 0) {
                 aggroCooldownTicks--;
                 return;
@@ -433,6 +462,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 aggroTicksRemaining = randomRange(60, 120); // 3 - 6 seconds
                 aggroCooldownTicks = randomRange(100, 180);
                 aggroStrafeRight = RANDOM.nextBoolean();
+                continuousJumpingForAggro = true;
+                sendCommand(client, "player " + botName + " jump continuous");
             } else {
                 aggroCooldownTicks = 10;
             }
@@ -441,7 +472,11 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
         aggroTicksRemaining--;
 
-        boolean isFalling = !bot.onGround() && bot.getDeltaMovement().y < -0.04;
+        if (!continuousJumpingForAggro) {
+            continuousJumpingForAggro = true;
+            sendCommand(client, "player " + botName + " jump continuous");
+        }
+
         boolean opponentLow = opponent != null && opponent.getHealth() <= 8.0F; // <= 4 hearts
         boolean opponentRunningAway = opponent != null
             && bot.distanceTo(opponent) >= 4.0
@@ -459,18 +494,18 @@ public class PvPBotLT4Client implements ClientModInitializer {
             sendCommand(client, "player " + botName + (aggroStrafeRight ? " move right" : " move left"));
         }
 
-        if (isFalling) {
-            // Aggro crit chain while falling
-            if (opponent != null && bot.distanceTo(opponent) <= 3.6 && (clientTicks - lastAggroHitTick) > 3) {
-                lastAggroHitTick = clientTicks;
-                sendCommand(client, "player " + botName + " attack once");
-            }
-        } else {
-            // Suppress normal non-falling attacks during aggro
+        // Spam /player <bot> attack when NOT falling; stop spamming when falling so crits connect, then repeat
+        if (!isBotFalling) {
             sendCommand(client, "player " + botName + " attack");
+        } else if (opponent != null && opponent.isAlive() && bot.distanceTo(opponent) <= 3.7 && (clientTicks - lastAggroHitTick) >= 5) {
+            lastAggroHitTick = clientTicks;
+            sendCommand(client, "player " + botName + " unsprint");
+            sendCommand(client, "player " + botName + " attack once");
         }
 
         if (aggroTicksRemaining == 0) {
+            continuousJumpingForAggro = false;
+            sendCommand(client, "player " + botName + " jump");
             sendCommand(client, "player " + botName + " move");
         }
     }
@@ -488,7 +523,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
         sendCommand(client, "player " + botName + " hotbar " + webSlot);
         sendCommand(client, "player " + botName + " attack once");
 
-        // Place cobweb 1 block in front of the single locked opponent only
         if (opponent != null && opponent.isAlive() && !isBotEntity(opponent) && !isRealPlayer(opponent)) {
             Vec3 look = opponent.getLookAngle().normalize();
             BlockPos webPos = BlockPos.containing(
@@ -500,7 +534,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
             sendCommand(client, "playsound minecraft:block.cobweb.place block @a " + webPos.getX() + " " + webPos.getY() + " " + webPos.getZ() + " 1.0 1.0");
         }
 
-        // Equip golden apple and use continuously while backing up
         int gappleSlot = findHotbarSlot(bot, this::isGoldenApple);
         if (gappleSlot != -1) {
             sendCommand(client, "player " + botName + " hotbar " + gappleSlot);
@@ -534,11 +567,10 @@ public class PvPBotLT4Client implements ClientModInitializer {
         return null;
     }
 
-    private void onBotHitOpponent(Minecraft client, Player bot, Player opponent) {
-        boolean isFalling = !bot.onGround() && bot.getDeltaMovement().y < -0.04;
-
-        if (critEnabled && isFalling && (clientTicks - lastCritHitTick) > 4) {
+    private void onBotHitOpponent(Minecraft client, Player bot, Player opponent, boolean isBotFalling) {
+        if (critEnabled && isBotFalling && (clientTicks - lastCritHitTick) > 4) {
             lastCritHitTick = clientTicks;
+            sendCommand(client, "player " + botName + " unsprint");
             sendCommand(client, "player " + botName + " attack once");
         }
 
