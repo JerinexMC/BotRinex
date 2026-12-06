@@ -16,7 +16,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
@@ -923,7 +923,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         for (int i = 0; i < 9; i++) {
             ItemStack stack = bot.getInventory().getItem(i);
             if (!stack.isEmpty() && stack.getCount() > 0) {
-                ResourceLocation key = BuiltInRegistries.ITEM.getKey(stack.getItem());
+                Identifier key = BuiltInRegistries.ITEM.getKey(stack.getItem());
                 if (key.getPath().endsWith("_pressure_plate")) {
                     return i + 1;
                 }
@@ -1279,7 +1279,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
                         blockActionCooldown = 14;
                         sendCommand(client, "setblock " + shieldWallGround.getX() + " " + shieldWallGround.getY() + " " + shieldWallGround.getZ() + " " + blockId + " replace");
                         playBlockSound(client, shieldWallGround, blockId);
-                        // Side-step behind cover to dodge follow-up hit
                         sendCommand(client, RANDOM.nextBoolean() ? "player " + botName + " move left" : "player " + botName + " move right");
                         pendingStackedTopPos = shieldWallGround.above();
                         pendingStackedBlockId = blockId;
@@ -1289,7 +1288,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 }
             }
 
-            // 2. Side-block dodge when taking damage or strafing close (places a 1-block cover beside/in front and shifts)
+            // 2. Side-block dodge when taking damage or strafing close
             if ((botTookDamage || (dist >= 2.6 && dist <= 5.0 && RANDOM.nextInt(14) == 0))) {
                 int sideSign = RANDOM.nextBoolean() ? 1 : -1;
                 BlockPos sideCover = BlockPos.containing(
@@ -1327,7 +1326,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        // 4. General movement/chase block placement (bridge under air or place dodge step)
+        // 4. General movement/chase block placement
         if (RANDOM.nextInt(12) == 0) {
             placeBoostBlockUnderBot(client, bot, opponent);
         }
@@ -1392,7 +1391,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         for (int i = 0; i < 9; i++) {
             ItemStack stack = bot.getInventory().getItem(i);
             if (!stack.isEmpty() && stack.getItem() instanceof BlockItem && !stack.is(Items.COBWEB)) {
-                ResourceLocation key = BuiltInRegistries.ITEM.getKey(stack.getItem());
+                Identifier key = BuiltInRegistries.ITEM.getKey(stack.getItem());
                 if (!key.getPath().endsWith("_pressure_plate")) {
                     return i + 1;
                 }
