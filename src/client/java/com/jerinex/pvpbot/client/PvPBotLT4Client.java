@@ -982,6 +982,12 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 }
             }
 
+            // Eating has priority over movement: do not let chase/strafe modules cancel food use.
+            if (autoFoodUsing) {
+                sendCommand(client, "player " + botName + " move");
+                return;
+            }
+
             // Strafe / food chase / runner bunny-hop logic
             if (!strafeEnabled) {
                 stopContinuousJump(client);
