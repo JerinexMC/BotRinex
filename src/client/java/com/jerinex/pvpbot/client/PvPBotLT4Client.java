@@ -99,6 +99,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static int spearTechCooldownRemaining = 0;
     private static boolean prevTickHoldingGapple = false;
     private static int lowHpAutoFoodCooldown = 0;
+    private static boolean autoFoodUsing = false;
+    private static int shieldBreakRestoreTicks = 0;
+    private static int shieldBreakRestoreSlot = -1;
     private static boolean spearAttackSpeedApplied = false;
 
     // WindCharge illusion sequence:
@@ -678,15 +681,31 @@ public class PvPBotLT4Client implements ClientModInitializer {
             // Fast spear attack speed while holding a spear; reset when not holding a spear
             syncSpearAttackSpeedAttribute(client, bot);
 
-            // Automatic best-food equip when bot is at 3 hearts (6.0F) or lower
-            if (bot.getHealth() <= 6.0F && lowHpAutoFoodCooldown <= 0
-                && windChargeTechStep == 0 && spearTechStep == 0 && webBubblePhase == 0) {
-                if (!isHoldingFood(bot)) {
-                    int bestFoodSlot = findBestFoodHotbarSlot(bot);
-                    if (bestFoodSlot != -1) {
-                        lowHpAutoFoodCooldown = 12;
-                        sendCommand(client, "player " + botName + " hotbar " + bestFoodSlot);
-                    }
+            // Low-health food controller: equip food AND actively hold use until eating is finished.
+            boolean canAutoEat = bot.getHealth() <= 6.0F
+                && windChargeTechStep == 0 && spearTechStep == 0 && webBubblePhase == 0;
+            if (canAutoEat && !isHoldingFood(bot) && lowHpAutoFoodCooldown <= 0) {
+                int bestFoodSlot = findBestFoodHotbarSlot(bot);
+                if (bestFoodSlot != -1) {
+                    lowHpAutoFoodCooldown = 12;
+                    sendCommand(client, "player " + botName + " hotbar " + bestFoodSlot);
+                }
+            }
+            boolean shouldAutoEat = canAutoEat && isHoldingFood(bot);
+            if (shouldAutoEat && !autoFoodUsing) {
+                sendCommand(client, "player " + botName + " use continuous");
+                autoFoodUsing = true;
+            } else if (!shouldAutoEat && autoFoodUsing) {
+                sendCommand(client, "player " + botName + " use");
+                autoFoodUsing = false;
+            }
+
+            // Restore the normal weapon after giving PvPBot's automatic hit system time to use the axe.
+            if (shieldBreakRestoreTicks > 0) {
+                shieldBreakRestoreTicks--;
+                if (shieldBreakRestoreTicks == 0 && shieldBreakRestoreSlot >= 1 && shieldBreakRestoreSlot <= 9) {
+                    sendCommand(client, "player " + botName + " hotbar " + shieldBreakRestoreSlot);
+                    shieldBreakRestoreSlot = -1;
                 }
             }
 
@@ -701,7 +720,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 handleInstantGappleTechs(client, bot);
             }
 
-            handleAutomaticFoodBuffs(client, bot);
+            // No command-granted regeneration/resistance/saturation: food must provide its real effects.
             scanBotInventoryCobwebs(bot);
             Player opponent = findLockedOpponent(client, bot);
             if (opponent != null && opponent.getMainHandItem().is(Items.COBWEB)) {
@@ -961,6 +980,12 @@ public class PvPBotLT4Client implements ClientModInitializer {
                         spacingCooldownRemaining = SPACING_COOLDOWN_TICKS;
                     }
                 }
+            }
+
+            // Eating has priority over movement: do not let chase/strafe modules cancel food use.
+            if (autoFoodUsing) {
+                sendCommand(client, "player " + botName + " move");
+                return;
             }
 
             // Strafe / food chase / runner bunny-hop logic
@@ -2402,10 +2427,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
         boolean isShielding = isEntityShielding(bot);
         if (isShielding && !wasBotShielding) {
             wasBotShielding = true;
-            sendCommand(client, "effect give " + botName + " minecraft:slowness infinite 3 true");
         } else if (!isShielding && wasBotShielding) {
             wasBotShielding = false;
-            sendCommand(client, "effect clear " + botName + " minecraft:slowness");
         }
 
         Player shieldTarget = null;
@@ -2422,17 +2445,16 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        if (shieldTarget != null && (clientTicks - lastShieldBreakTick) >= 12) {
+        if (shieldTarget != null && shieldBreakRestoreTicks <= 0 && (clientTicks - lastShieldBreakTick) >= 12) {
             int axeSlot = findHotbarSlot(bot, stack -> stack.getItem() instanceof AxeItem || stack.is(ItemTags.AXES));
             int swordSlot = findHotbarSlot(bot, stack -> stack.is(ItemTags.SWORDS));
             if (axeSlot != -1) {
                 lastShieldBreakTick = clientTicks;
-                sendCommand(client, "player " + botName + " stop");
+                // Do not issue an extra attack: PvPBot already performs hits.
+                // Keep the axe selected briefly so its normal hit logic can disable the shield.
                 sendCommand(client, "player " + botName + " hotbar " + axeSlot);
-                sendCommand(client, "player " + botName + " attack once");
-                if (swordSlot != -1) {
-                    sendCommand(client, "player " + botName + " hotbar " + swordSlot);
-                }
+                shieldBreakRestoreSlot = swordSlot;
+                shieldBreakRestoreTicks = 8;
                 if (stunEnabled) {
                     stunFollowUpTicks = randomRange(1, 3);
                     if (cobwebEnabled && getEffectiveCobwebCount(bot) > 0) {
