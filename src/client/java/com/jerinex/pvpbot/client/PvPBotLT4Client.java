@@ -1033,7 +1033,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
     }
 
-    private void clearSpearAttackSpeed(Minecraft client) {
+    private static void clearSpearAttackSpeed(Minecraft client) {
         if (spearAttackSpeedApplied) {
             spearAttackSpeedApplied = false;
             if (client != null && client.player != null) {
