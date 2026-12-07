@@ -92,23 +92,27 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static int webBubblePhaseTicks = 0;
     private static BlockPos webBubbleTargetBlock = null;
 
-    // WindCharge & Lunge Spear tech state
+    // WindCharge & Spear tech state
     private static final int WINDCHARGE_TECH_COOLDOWN_TICKS = 100; // 5 seconds
     private static final int SPEAR_TECH_COOLDOWN_TICKS = 40;        // 2 seconds
     private static int windChargeTechCooldownRemaining = 0;
     private static int spearTechCooldownRemaining = 0;
     private static boolean prevTickHoldingGapple = false;
     private static int lowHpAutoFoodCooldown = 0;
+    private static boolean spearAttackSpeedApplied = false;
 
-    // Windcharge multi-step state:
-    // 0=idle, 1=use once next tick, 2=jump once next tick, 3=equip gapple & hold 40t next tick
+    // WindCharge illusion sequence:
+    // 0=idle, 1=spawn downward windcharge + strafe + jump next tick, 2=hold gapple for 2s (40t)
     private static int windChargeTechStep = 0;
     private static int windChargeHoldGappleTicks = 0;
     private static int windChargeStrafeTicks = 0;
     private static int pendingPostWindChargeSpearTicks = -1;
 
-    // Spear lunge state: 0=idle, 1=attack once next tick, 2=re-equip food next tick
+    // Spear sequence:
+    // 0=idle, 1=wait 1 tick after gapple equip before equipping spear, 2=active 5-tick spear hold (attacks at tick 2 of hold, returns to food after 5 ticks)
     private static int spearTechStep = 0;
+    private static int spearHoldTicksElapsed = 0;
+    private static int spearActiveSlot = -1;
     private static int spearReturnFoodSlot = -1;
 
     // Anti-spam guard right after placing a cobweb
@@ -238,6 +242,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         stopAnklesBreaker(client);
         stopRandomWasd(client);
         clearSpeedBoost(client);
+        clearSpearAttackSpeed(client);
         if (sneakingForHeadweb && client != null && client.player != null) {
             sendCommand(client, "player " + botName + " unsneak");
         }
@@ -255,6 +260,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
         windChargeStrafeTicks = 0;
         pendingPostWindChargeSpearTicks = -1;
         spearTechStep = 0;
+        spearHoldTicksElapsed = 0;
+        spearActiveSlot = -1;
         spearReturnFoodSlot = -1;
         hitSelectCooldownRemaining = 0;
         hitSelectWindowRemaining = 0;
@@ -443,7 +450,10 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 spearEnabled = val;
                 if (!val) {
                     spearTechStep = 0;
+                    spearHoldTicksElapsed = 0;
+                    spearActiveSlot = -1;
                     pendingPostWindChargeSpearTicks = -1;
+                    clearSpearAttackSpeed(client);
                 }
             }
             default -> {
@@ -540,6 +550,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
                                 windChargeStrafeTicks = 0;
                                 pendingPostWindChargeSpearTicks = -1;
                                 spearTechStep = 0;
+                                spearHoldTicksElapsed = 0;
+                                spearActiveSlot = -1;
+                                spearAttackSpeedApplied = false;
                                 prevTickHoldingGapple = false;
                                 hitSelectSeenOpponents.clear();
                                 hitSelectHoldingAttack = false;
@@ -662,6 +675,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
             boolean botTouchingCobweb = isEntityTouchingAnyCobweb(client.level, bot);
 
+            // Fast spear attack speed while holding a spear; reset when not holding a spear
+            syncSpearAttackSpeedAttribute(client, bot);
+
             // Automatic best-food equip when bot is at 3 hearts (6.0F) or lower
             if (bot.getHealth() <= 6.0F && lowHpAutoFoodCooldown <= 0
                 && windChargeTechStep == 0 && spearTechStep == 0 && webBubblePhase == 0) {
@@ -674,7 +690,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 }
             }
 
-            // Tick active WindCharge & Lunge Spear sequences before updating prevTickHoldingGapple
+            // Tick active WindCharge illusion & Spear sequences before updating prevTickHoldingGapple
             tickWindChargeAndSpearTechs(client, bot, botTouchingCobweb);
 
             boolean holdingGappleNow = isHoldingGoldenApple(bot);
@@ -958,7 +974,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 return;
             }
 
-            if (spacingRetreatingWithGapple || webJumpLeftActive || superSpacingMode || dodgeMovingLeft || dodgeMovingRight || anklesTicksRemaining > 0 || windChargeStrafeTicks > 0) {
+            if (spacingRetreatingWithGapple || webJumpLeftActive || superSpacingMode || dodgeMovingLeft || dodgeMovingRight || anklesTicksRemaining > 0 || windChargeStrafeTicks > 0 || spearTechStep > 0) {
                 return;
             }
 
@@ -1007,9 +1023,28 @@ public class PvPBotLT4Client implements ClientModInitializer {
         });
     }
 
+    private void syncSpearAttackSpeedAttribute(Minecraft client, Player bot) {
+        boolean holdingSpear = isSpearItem(bot.getMainHandItem()) || spearTechStep == 2;
+        if (holdingSpear && !spearAttackSpeedApplied) {
+            spearAttackSpeedApplied = true;
+            sendCommand(client, "attribute " + botName + " minecraft:attack_speed base set 10");
+        } else if (!holdingSpear && spearAttackSpeedApplied) {
+            clearSpearAttackSpeed(client);
+        }
+    }
+
+    private void clearSpearAttackSpeed(Minecraft client) {
+        if (spearAttackSpeedApplied) {
+            spearAttackSpeedApplied = false;
+            if (client != null && client.player != null) {
+                sendCommand(client, "attribute " + botName + " minecraft:attack_speed modifier remove pvpbot_spear_spd");
+                sendCommand(client, "attribute " + botName + " minecraft:attack_speed base set 4");
+            }
+        }
+    }
+
     private void handleInstantGappleTechs(Minecraft client, Player bot) {
-        int wcHotbar = findHotbarSlot(bot, stack -> stack.is(Items.WIND_CHARGE));
-        boolean hasWindChargeInInv = hasItemInInventory(bot, Items.WIND_CHARGE) && wcHotbar != -1;
+        boolean hasWindChargeInInv = hasItemInInventory(bot, Items.WIND_CHARGE);
         boolean canWindCharge = windChargesEnabled
             && windChargeTechCooldownRemaining <= 0
             && hasWindChargeInInv
@@ -1024,44 +1059,41 @@ public class PvPBotLT4Client implements ClientModInitializer {
             return;
         }
 
-        // 50% choice when both spear and windcharge are available
         if (canWindCharge && canSpear) {
             if (RANDOM.nextBoolean()) {
-                startWindChargeTech(client, bot, wcHotbar, true);
+                startWindChargeIllusionTech(client, bot, true);
             } else {
-                startSpearLungeTech(client, bot, spearHotbar);
+                startSpearSequence(client, bot, spearHotbar);
             }
         } else if (canWindCharge) {
-            startWindChargeTech(client, bot, wcHotbar, false);
+            startWindChargeIllusionTech(client, bot, false);
         } else {
-            startSpearLungeTech(client, bot, spearHotbar);
+            startSpearSequence(client, bot, spearHotbar);
         }
     }
 
-    private void startWindChargeTech(Minecraft client, Player bot, int wcHotbar, boolean allowSpearCombo) {
+    private void startWindChargeIllusionTech(Minecraft client, Player bot, boolean allowSpearCombo) {
         windChargeTechCooldownRemaining = WINDCHARGE_TECH_COOLDOWN_TICKS; // 5s cooldown
         sendCommand(client, "execute as " + botName + " at " + botName + " run rotate @s ~ 90");
-        sendCommand(client, "player " + botName + " hotbar " + wcHotbar);
-        windChargeTechStep = 1; // 1 tick later: uses once
+        windChargeTechStep = 1; // 1 tick later: spawn downward windcharge + strafe + jump
 
-        // Sometimes windcharge first, then spear 4 ticks after using windcharge for a combo
-        if (allowSpearCombo && spearEnabled && spearTechCooldownRemaining <= 0 && RANDOM.nextFloat() < 0.40F) {
-            pendingPostWindChargeSpearTicks = 5; // 1 tick to use windcharge + 4 ticks after use = 5 ticks
+        if (allowSpearCombo && spearEnabled && spearTechCooldownRemaining <= 0 && RANDOM.nextFloat() < 0.45F) {
+            pendingPostWindChargeSpearTicks = 5; // 1 tick to spawn windcharge + 4 ticks after = 5 ticks
         } else {
             pendingPostWindChargeSpearTicks = -1;
         }
     }
 
-    private void startSpearLungeTech(Minecraft client, Player bot, int spearHotbar) {
+    private void startSpearSequence(Minecraft client, Player bot, int spearHotbar) {
         spearTechCooldownRemaining = SPEAR_TECH_COOLDOWN_TICKS; // 2s cooldown
         int gapSlot = findBestFoodHotbarSlot(bot);
         spearReturnFoodSlot = gapSlot != -1 ? gapSlot : 1;
-        sendCommand(client, "player " + botName + " hotbar " + spearHotbar);
-        spearTechStep = 1; // 1 tick later: /player botname attack once
+        spearActiveSlot = spearHotbar;
+        spearHoldTicksElapsed = 0;
+        spearTechStep = 1; // 1 tick after holding gap, hotbar/equip spear
     }
 
     private void tickWindChargeAndSpearTechs(Minecraft client, Player bot, boolean botTouchingCobweb) {
-        // Directional 20-tick strafe triggered when windcharge is used
         if (windChargeStrafeTicks > 0) {
             windChargeStrafeTicks--;
             if (windChargeStrafeTicks == 0) {
@@ -1069,7 +1101,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        // Hold golden apple for 2 seconds (40 ticks) after windcharge jump
         if (windChargeHoldGappleTicks > 0) {
             windChargeHoldGappleTicks--;
             int gapSlot = findBestFoodHotbarSlot(bot);
@@ -1082,54 +1113,79 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        // Step-by-step windcharge tech (1 tick use once -> 1 tick jump once -> 1 tick hold gapple 2s)
-        if (windChargeTechStep > 0) {
-            if (windChargeTechStep == 1) {
-                sendCommand(client, "player " + botName + " use once");
-                String[] dirs = {"move left", "move right", "move backward"};
-                String chosenDir = dirs[RANDOM.nextInt(dirs.length)];
-                windChargeStrafeTicks = 20;
-                sendCommand(client, "player " + botName + " " + chosenDir);
-                windChargeTechStep = 2;
-            } else if (windChargeTechStep == 2) {
-                if (!botTouchingCobweb) {
-                    sendCommand(client, "player " + botName + " jump once");
-                }
-                windChargeTechStep = 3;
-            } else if (windChargeTechStep == 3) {
-                int gapSlot = findBestFoodHotbarSlot(bot);
-                if (gapSlot != -1) {
-                    sendCommand(client, "player " + botName + " hotbar " + gapSlot);
-                    sendCommand(client, "player " + botName + " use continuous");
-                }
-                windChargeHoldGappleTicks = 40; // 2 seconds
-                windChargeTechStep = 0;
+        // WindCharge illusion: spawn wind charge underneath bot accelerating downwards
+        if (windChargeTechStep == 1) {
+            sendCommand(client, "execute as " + botName + " at " + botName + " run summon minecraft:wind_charge ~ ~-0.8 ~ {Motion:[0.0d,-1.8d,0.0d],AccelerationPower:0.1d}");
+            sendCommand(client, "execute as " + botName + " at " + botName + " run playsound minecraft:entity.wind_charge.throw player @a ~ ~ ~ 1.0 1.0");
+
+            String[] dirs = {"move left", "move right", "move backward"};
+            String chosenDir = dirs[RANDOM.nextInt(dirs.length)];
+            windChargeStrafeTicks = 20;
+            sendCommand(client, "player " + botName + " " + chosenDir);
+
+            if (!botTouchingCobweb) {
+                sendCommand(client, "player " + botName + " jump once");
             }
+
+            int gapSlot = findBestFoodHotbarSlot(bot);
+            if (gapSlot != -1) {
+                sendCommand(client, "player " + botName + " hotbar " + gapSlot);
+                sendCommand(client, "player " + botName + " use continuous");
+            }
+            windChargeHoldGappleTicks = 40; // Hold gapple for 2 seconds
+            windChargeTechStep = 0;
         }
 
-        // Delayed spear lunge combo 4 ticks after using windcharge
+        // Delayed spear sequence 4 ticks after windcharge
         if (pendingPostWindChargeSpearTicks > 0) {
             pendingPostWindChargeSpearTicks--;
-            if (pendingPostWindChargeSpearTicks == 0 && !botTouchingCobweb && spearEnabled && spearTechCooldownRemaining <= 0) {
+            if (pendingPostWindChargeSpearTicks == 0 && spearEnabled && spearTechCooldownRemaining <= 0) {
                 int spearHotbar = findLungeSpearHotbarSlot(bot);
                 if (spearHotbar != -1) {
-                    startSpearLungeTech(client, bot, spearHotbar);
+                    startSpearSequence(client, bot, spearHotbar);
                 }
             }
         }
 
-        // Step-by-step spear lunge tech (equip spear -> 1t attack once -> equip food again)
-        if (spearTechStep > 0) {
-            if (spearTechStep == 1) {
-                sendCommand(client, "player " + botName + " attack once");
+        // Spear sequence:
+        // Step 1: 1 tick after gapple equipped -> equip spear & begin 5-tick hold
+        // Step 2: hold spear for 5 ticks total (spamming hotbar every tick); 2 ticks later attack once; after 5 ticks hold gap again
+        if (spearTechStep == 1) {
+            int slot = spearActiveSlot != -1 ? spearActiveSlot : findLungeSpearHotbarSlot(bot);
+            if (slot != -1) {
+                spearActiveSlot = slot;
+                spearHoldTicksElapsed = 1;
                 spearTechStep = 2;
-            } else if (spearTechStep == 2) {
+                sendCommand(client, "attribute " + botName + " minecraft:attack_speed base set 10");
+                spearAttackSpeedApplied = true;
+                sendCommand(client, "player " + botName + " hotbar " + slot);
+            } else {
+                spearTechStep = 0;
+            }
+        } else if (spearTechStep == 2) {
+            int slot = spearActiveSlot != -1 ? spearActiveSlot : findLungeSpearHotbarSlot(bot);
+            if (slot != -1) {
+                // Spam hotbar every tick so spear stays held for 5 ticks total
+                sendCommand(client, "player " + botName + " hotbar " + slot);
+            }
+
+            // 2 ticks after equipping spear (at hold tick 2), attack once
+            if (spearHoldTicksElapsed == 2) {
+                sendCommand(client, "player " + botName + " attack once");
+            }
+
+            if (spearHoldTicksElapsed >= 5) {
                 int foodSlot = spearReturnFoodSlot != -1 ? spearReturnFoodSlot : findBestFoodHotbarSlot(bot);
                 if (foodSlot != -1) {
                     sendCommand(client, "player " + botName + " hotbar " + foodSlot);
                 }
                 spearTechStep = 0;
+                spearHoldTicksElapsed = 0;
+                spearActiveSlot = -1;
                 spearReturnFoodSlot = -1;
+                clearSpearAttackSpeed(client);
+            } else {
+                spearHoldTicksElapsed++;
             }
         }
     }
@@ -1157,10 +1213,14 @@ public class PvPBotLT4Client implements ClientModInitializer {
         return -1;
     }
 
-    private boolean isSpearWithLunge(ItemStack stack) {
+    private boolean isSpearItem(ItemStack stack) {
         if (stack == null || stack.isEmpty()) return false;
         Identifier itemKey = BuiltInRegistries.ITEM.getKey(stack.getItem());
-        if (!itemKey.getPath().contains("spear")) {
+        return itemKey.getPath().contains("spear");
+    }
+
+    private boolean isSpearWithLunge(ItemStack stack) {
+        if (!isSpearItem(stack)) {
             return false;
         }
         ItemEnchantments enchantments = stack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY);
@@ -1174,13 +1234,10 @@ public class PvPBotLT4Client implements ClientModInitializer {
     }
 
     private int findBestFoodHotbarSlot(Player bot) {
-        // 1. Enchanted Golden Apple
         int egapple = findHotbarSlot(bot, stack -> !stack.isEmpty() && stack.is(Items.ENCHANTED_GOLDEN_APPLE));
         if (egapple != -1) return egapple;
-        // 2. Golden Apple
         int gapple = findHotbarSlot(bot, stack -> !stack.isEmpty() && stack.is(Items.GOLDEN_APPLE));
         if (gapple != -1) return gapple;
-        // 3. Any other food in hotbar
         return findHotbarSlot(bot, stack -> !stack.isEmpty() && stack.has(DataComponents.FOOD));
     }
 
@@ -1659,7 +1716,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             return;
         }
 
-        if (anklesTicksRemaining > 0 || dodgeMovingLeft || dodgeMovingRight || spacingRetreatingWithGapple || windChargeStrafeTicks > 0) {
+        if (anklesTicksRemaining > 0 || dodgeMovingLeft || dodgeMovingRight || spacingRetreatingWithGapple || windChargeStrafeTicks > 0 || spearTechStep > 0) {
             return;
         }
 
