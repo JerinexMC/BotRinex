@@ -21,9 +21,9 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.entity.projectile.ThrownEnderPearl;
 import net.minecraft.world.item.AxeItem;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
@@ -42,9 +42,9 @@ import net.minecraft.world.phys.Vec3;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -1399,7 +1399,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
     private void tickTimedCobwebs(Minecraft client) {
         if (timedCobwebs.isEmpty() || client.level == null) return;
-        Iterator<TimedCobweb> it = timedCobwebs.iterator();
+        ListIterator<TimedCobweb> it = timedCobwebs.listIterator();
         while (it.hasNext()) {
             TimedCobweb tc = it.next();
             int nextTicks = tc.ticksRemaining() - 1;
@@ -1422,7 +1422,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         // When bot's pearl is thrown, jump once right before it touches the ground
         if (botPearlInFlight) {
             botPearlFlightTicks++;
-            ThrownEnderPearl botPearl = findNearestThrownPearl(level, bot.position(), 24.0);
+            Entity botPearl = findNearestThrownPearl(level, bot.position(), 24.0);
             boolean nearGround = false;
             if (botPearl != null) {
                 Vec3 vel = botPearl.getDeltaMovement();
@@ -1459,7 +1459,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             return; // Realistic: requires pearl in inventory/hotbar
         }
 
-        ThrownEnderPearl oppPearl = findNearestThrownPearl(level, opponent.position(), 18.0);
+        Entity oppPearl = findNearestThrownPearl(level, opponent.position(), 18.0);
         boolean oppThrewPearl = oppPearl != null;
         boolean oppLowWithBotHigherHp = opponent.getHealth() <= 8.0F && bot.getHealth() > opponent.getHealth();
         boolean ignoreHeartsCondition = oppThrewPearl && RANDOM.nextFloat() < 0.35F;
@@ -1488,15 +1488,15 @@ public class PvPBotLT4Client implements ClientModInitializer {
         botPearlJumpedOnLanding = false;
     }
 
-    private ThrownEnderPearl findNearestThrownPearl(Level level, Vec3 nearPos, double radius) {
-        List<ThrownEnderPearl> pearls = level.getEntitiesOfClass(
-            ThrownEnderPearl.class,
-            new AABB(nearPos.x - radius, nearPos.y - radius, nearPos.z - radius, nearPos.x + radius, nearPos.y + radius, nearPos.z + radius)
+    private Entity findNearestThrownPearl(Level level, Vec3 nearPos, double radius) {
+        List<Entity> pearls = level.getEntitiesOfClass(
+            Entity.class,
+            new AABB(nearPos.x - radius, nearPos.y - radius, nearPos.z - radius, nearPos.x + radius, nearPos.y + radius, nearPos.z + radius),
+            entity -> entity.isAlive() && entity.getType() == EntityType.ENDER_PEARL
         );
-        ThrownEnderPearl best = null;
+        Entity best = null;
         double bestDistSq = Double.MAX_VALUE;
-        for (ThrownEnderPearl p : pearls) {
-            if (!p.isAlive()) continue;
+        for (Entity p : pearls) {
             double dSq = p.position().distanceToSqr(nearPos);
             if (dSq < bestDistSq) {
                 bestDistSq = dSq;
@@ -1507,7 +1507,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
     }
 
     // Projectile trajectory compensation: simulates pearl step motion + gravity (0.03 per tick, drag 0.99)
-    private Vec3 predictPearlTrajectoryTarget(Level level, Player bot, Player opponent, ThrownEnderPearl oppPearl) {
+    private Vec3 predictPearlTrajectoryTarget(Level level, Player bot, Player opponent, Entity oppPearl) {
         if (oppPearl != null) {
             Vec3 pos = oppPearl.position();
             Vec3 vel = oppPearl.getDeltaMovement();
