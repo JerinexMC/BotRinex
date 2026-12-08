@@ -23,6 +23,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.ThrownEnderPearl;
 import net.minecraft.world.item.AxeItem;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
@@ -38,9 +39,12 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -65,10 +69,23 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static boolean webBubbleEnabled = false;
     private static boolean windChargesEnabled = false;
     private static boolean spearEnabled = false;
+    private static boolean pearlAggroEnabled = false;
 
     private static String botName = "Bot";
     private static UUID lockedOpponentUuid = null;
     private static final Set<UUID> aggressiveOpponents = new HashSet<>();
+
+    // Temporary cobweb timers (e.g., 1.2s = 24 ticks for low-HP close cobweb)
+    private static final List<TimedCobweb> timedCobwebs = new ArrayList<>();
+
+    private record TimedCobweb(BlockPos pos, int ticksRemaining) {
+    }
+
+    // PearlAggro state
+    private static int pearlAggroCooldownTicks = 0;
+    private static boolean botPearlInFlight = false;
+    private static int botPearlFlightTicks = 0;
+    private static boolean botPearlJumpedOnLanding = false;
 
     // Hitselect state (5-10 blocks first encounter, 60% chance, 10s = 200t cooldown, 2s = 40t window)
     private static final int HITSELECT_COOLDOWN_TICKS = 200;
@@ -121,9 +138,21 @@ public class PvPBotLT4Client implements ClientModInitializer {
     // Anti-spam guard right after placing a cobweb
     private static int postCobwebAttackSuppressTicks = 0;
 
-    // Strafe timer
+    // Strafe & post-hit tap-back states
     private static int strafeTicksRemaining = 0;
-    private static String pendingStrafeStopCommand = null;
+    private static String strafeSideDir = null;
+    private static boolean strafeForwardActive = false;
+    private static int postHitBackStep = 0; // 0=none, 1=wait 1t after stop move, 2=move backward tick 1, 3=move backward tick 2 then stop
+
+    // Spin around opponent state (3-5 seconds = 60-100 ticks: jump continuous + move left + move forward)
+    private static int spinTicksRemaining = 0;
+    private static int spinCooldownTicks = 40;
+    private static boolean spinJumping = false;
+
+    // Un-surround backward step state
+    private static int surroundEscapeTicks = 0;
+    private static int surroundEscapeCooldown = 0;
+    private static String surroundEscapeSideDir = null;
 
     // Controlled jump & upgraded aggro states
     private static boolean continuousJumpingForRunner = false;
@@ -189,6 +218,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
     private static final Map<Integer, Integer> trackedCobwebSlots = new HashMap<>();
     private static int estimatedOpponentCobwebs = 64;
     private static int cobwebCooldownTicks = 0;
+    private static int closeCobwebCooldownTicks = 0;
     private static int botHitCounter = 0;
     private static int nextHitwebThreshold = 6;
     private static int pendingHitwebTicks = -1;
@@ -245,12 +275,21 @@ public class PvPBotLT4Client implements ClientModInitializer {
         cancelStrafe(client);
         stopContinuousJump(client);
         stopAggroMovement(client);
+        stopSpinAround(client);
+        stopSurroundEscape(client);
         clearWebCombatStates(client);
         stopBotForcedShield(client);
         stopAnklesBreaker(client);
         stopRandomWasd(client);
         clearSpeedBoost(client);
         clearSpearAttackSpeed(client);
+        timedCobwebs.clear();
+        pearlAggroCooldownTicks = 0;
+        botPearlInFlight = false;
+        botPearlFlightTicks = 0;
+        botPearlJumpedOnLanding = false;
+        postHitBackStep = 0;
+        closeCobwebCooldownTicks = 0;
         if (sneakingForHeadweb && client != null && client.player != null) {
             sendCommand(client, "player " + botName + " unsneak");
         }
@@ -356,6 +395,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         map.put("webubble", webBubbleEnabled);
         map.put("windcharges", windChargesEnabled);
         map.put("spear", spearEnabled);
+        map.put("pearlaggro", pearlAggroEnabled);
         return map;
     }
 
@@ -467,6 +507,14 @@ public class PvPBotLT4Client implements ClientModInitializer {
                     clearSpearAttackSpeed(client);
                 }
             }
+            case "pearlaggro" -> {
+                pearlAggroEnabled = val;
+                if (!val) {
+                    botPearlInFlight = false;
+                    botPearlFlightTicks = 0;
+                    botPearlJumpedOnLanding = false;
+                }
+            }
             default -> {
             }
         }
@@ -476,6 +524,26 @@ public class PvPBotLT4Client implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
             dispatcher.register(
                 ClientCommandManager.literal("bot")
+                    .then(ClientCommandManager.literal("pearlaggro")
+                        .then(ClientCommandManager.literal("true")
+                            .executes(ctx -> {
+                                setSettingByName("pearlaggro", true, Minecraft.getInstance());
+                                ctx.getSource().sendFeedback(Component.literal(
+                                    "§8[§bBot§8] §7pearlaggro: §aENABLED §8(Target: §f" + botName + "§8)"
+                                ));
+                                return 1;
+                            })
+                        )
+                        .then(ClientCommandManager.literal("false")
+                            .executes(ctx -> {
+                                setSettingByName("pearlaggro", false, Minecraft.getInstance());
+                                ctx.getSource().sendFeedback(Component.literal(
+                                    "§8[§bBot§8] §7pearlaggro: §cDISABLED"
+                                ));
+                                return 1;
+                            })
+                        )
+                    )
                     .then(ClientCommandManager.literal("enable")
                         .then(ClientCommandManager.literal("all")
                             .executes(ctx -> {
@@ -508,6 +576,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                         .then(toggleBranch("webubble", val -> setSettingByName("webubble", val, Minecraft.getInstance())))
                         .then(toggleBranch("windcharges", val -> setSettingByName("windcharges", val, Minecraft.getInstance())))
                         .then(toggleBranch("spear", val -> setSettingByName("spear", val, Minecraft.getInstance())))
+                        .then(toggleBranch("pearlaggro", val -> setSettingByName("pearlaggro", val, Minecraft.getInstance())))
                     )
                     .then(ClientCommandManager.literal("list")
                         .executes(ctx -> {
@@ -553,6 +622,14 @@ public class PvPBotLT4Client implements ClientModInitializer {
                                 aggroCooldownTicks = 0;
                                 aggroSideMoveDir = null;
                                 continuousJumpingForAggro = false;
+                                spinTicksRemaining = 0;
+                                spinJumping = false;
+                                surroundEscapeTicks = 0;
+                                surroundEscapeSideDir = null;
+                                postHitBackStep = 0;
+                                botPearlInFlight = false;
+                                botPearlFlightTicks = 0;
+                                botPearlJumpedOnLanding = false;
                                 hitSelectSeenOpponents.clear();
                                 hitSelectHoldingAttack = false;
                                 hitSelectWindowRemaining = 0;
@@ -625,7 +702,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 }
             }
 
-            triggerStrafe();
+            triggerStrafe(target instanceof Player tp ? tp : null);
             return InteractionResult.PASS;
         });
     }
@@ -640,6 +717,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
             if (spacingCooldownRemaining > 0) spacingCooldownRemaining--;
             if (cobwebCooldownTicks > 0) cobwebCooldownTicks--;
+            if (closeCobwebCooldownTicks > 0) closeCobwebCooldownTicks--;
             if (webCounterCooldownRemaining > 0) webCounterCooldownRemaining--;
             if (waterEscapeCooldownRemaining > 0) waterEscapeCooldownRemaining--;
             if (hitSelectCooldownRemaining > 0) hitSelectCooldownRemaining--;
@@ -648,9 +726,12 @@ public class PvPBotLT4Client implements ClientModInitializer {
             if (webBubbleCooldownRemaining > 0) webBubbleCooldownRemaining--;
             if (windChargeTechCooldownRemaining > 0) windChargeTechCooldownRemaining--;
             if (spearTechCooldownRemaining > 0) spearTechCooldownRemaining--;
+            if (pearlAggroCooldownTicks > 0) pearlAggroCooldownTicks--;
             if (lowHpAutoFoodCooldown > 0) lowHpAutoFoodCooldown--;
             if (postCobwebAttackSuppressTicks > 0) postCobwebAttackSuppressTicks--;
             if (aggroCooldownTicks > 0) aggroCooldownTicks--;
+            if (spinCooldownTicks > 0) spinCooldownTicks--;
+            if (surroundEscapeCooldown > 0) surroundEscapeCooldown--;
             if (idleJumpCooldownTicks > 0) idleJumpCooldownTicks--;
             if (foodBuffCooldownTicks > 0) foodBuffCooldownTicks--;
             if (dodgeCooldownTicks > 0) dodgeCooldownTicks--;
@@ -659,13 +740,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
             if (stackedBlockCooldownRemaining > 0) stackedBlockCooldownRemaining--;
             if (botShieldCooldownTicks > 0) botShieldCooldownTicks--;
 
-            if (strafeTicksRemaining > 0) {
-                strafeTicksRemaining--;
-                if (strafeTicksRemaining == 0 && pendingStrafeStopCommand != null) {
-                    sendCommand(client, pendingStrafeStopCommand);
-                    pendingStrafeStopCommand = null;
-                }
-            }
+            tickTimedCobwebs(client);
 
             Player bot = findBotEntity(client);
             if (bot == null || !bot.isAlive() || isRealPlayer(bot)) {
@@ -676,6 +751,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
             Player opponent = findLockedOpponent(client, bot);
             boolean botTookDamage = bot.hurtTime > 0 || (prevBotHealth >= 0 && bot.getHealth() < prevBotHealth - 0.01F);
             prevBotHealth = bot.getHealth();
+
+            // Tick active strafe window and post-hit ground tap-back
+            tickStrafeAndTapBack(client, bot);
 
             // Fast spear attack speed while holding a spear; reset when not holding a spear
             syncSpearAttackSpeedAttribute(client, bot);
@@ -733,6 +811,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 if (continuousJumpingForAggro) {
                     continuousJumpingForAggro = false;
                 }
+                if (spinJumping) {
+                    spinJumping = false;
+                }
             }
 
             // Always tick background timers & cleanups even if webBubblePhase is active
@@ -740,6 +821,15 @@ public class PvPBotLT4Client implements ClientModInitializer {
             tickBotInCobwebAndWaterEscape(client, bot, opponent, botTouchingCobweb);
             tickPendingCounterCob(client, bot, opponent);
             tickPendingWindCharge(client, bot, botTouchingCobweb);
+
+            // PearlAggro tick & thrown pearl tracking
+            if (pearlAggroEnabled) {
+                handlePearlAggro(client, bot, opponent, botTouchingCobweb);
+            } else {
+                botPearlInFlight = false;
+                botPearlFlightTicks = 0;
+                botPearlJumpedOnLanding = false;
+            }
 
             // Stun follow-up attack + stunweb
             if (stunFollowUpTicks > 0) {
@@ -777,7 +867,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 }
             }
 
-            // Gapple retreat timer (eating uses sound illusion only, no use continuous)
+            // Gapple retreat timer (moves backward while holding gapple; eating uses sound illusion only)
             if (spacingRetreatingWithGapple) {
                 gappleRetreatTicks--;
                 boolean stillHoldingGapple = isHoldingGoldenApple(bot);
@@ -829,6 +919,28 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 tryHeadWebbing(client, bot, opponent);
             }
 
+            // Low-HP (<= 4 hearts = 8.0F) close-range (2-4 blocks) cobweb inside opp (60% chance, 1.2s = 24 ticks)
+            if (opponent != null && opponent.isAlive() && closeCobwebCooldownTicks <= 0 && getEffectiveCobwebCount(bot) > 0) {
+                double dist = bot.distanceTo(opponent);
+                if (opponent.getHealth() <= 8.0F && dist >= 2.0 && dist <= 4.0) {
+                    closeCobwebCooldownTicks = 26;
+                    if (RANDOM.nextFloat() < 0.60F) {
+                        tryPlaceLowHpInsideCobweb(client, bot, opponent);
+                    }
+                }
+            }
+
+            // Close-range (2-4 blocks) opponent on cobweb -> 30% chance to cobweb opp without overwriting existing cobweb
+            if (opponent != null && opponent.isAlive() && oppTouchingCobweb && closeCobwebCooldownTicks <= 0 && getEffectiveCobwebCount(bot) > 0) {
+                double dist = bot.distanceTo(opponent);
+                if (dist >= 2.0 && dist <= 4.0) {
+                    closeCobwebCooldownTicks = 20;
+                    if (RANDOM.nextFloat() < 0.30F) {
+                        tryPlaceOpponentCobwebWithoutOverwrite(client, bot, opponent);
+                    }
+                }
+            }
+
             // Hitselect logic
             handleHitSelectLogic(client, bot, opponent, botTookDamage, botTouchingCobweb);
 
@@ -843,6 +955,12 @@ public class PvPBotLT4Client implements ClientModInitializer {
             if (!botTouchingCobweb) {
                 handleIdleOpponentJump(client, bot, opponent);
             }
+
+            // Spin around opponent (3-5 seconds = 60-100 ticks: jump continuous + move left + move forward; stops if opp runs or eats)
+            handleSpinAroundOpponent(client, bot, opponent, botTouchingCobweb);
+
+            // Step backward if surrounded by cobwebs until not surrounded (occasional, non-spammy)
+            handleSurroundBackwardStep(client, bot);
 
             // Upgraded aggro: more frequent, continuous jump + move forward + move left or right
             if (aggroEnabled) {
@@ -901,8 +1019,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 handleBotShieldingLogic(client, bot, opponent, botTookDamage);
                 if (!botForcedShieldActive && !isHoldingFood(bot) && opponent != null && opponent.isAlive()) {
                     boolean oppHoldingFood = isHoldingFood(opponent);
-                    boolean oppRunningAway = !isGenerallyFacing(opponent, bot)
-                        && opponent.getDeltaMovement().horizontalDistanceSqr() > 0.012;
+                    boolean oppRunningAway = isOpponentRunningAway(opponent, bot);
 
                     if (oppHoldingFood || oppRunningAway) {
                         sendCommand(client, "player " + botName + " use");
@@ -951,12 +1068,24 @@ public class PvPBotLT4Client implements ClientModInitializer {
                 onBotHitOpponent(client, bot, hitOpponent, isBotFalling, botTouchingCobweb);
             }
 
-            // Spacing trigger on low-HP hit
+            // Spacing trigger on low-HP hit (gapple retreat only; no unwanted backward spam)
             if (spacingEnabled && botTookDamage && cobwebDelayTicks < 0 && !spacingRetreatingWithGapple && spacingCooldownRemaining <= 0) {
                 if (opponent != null && opponent.isAlive() && isInCobwebRange(bot, opponent) && bot.getHealth() <= 8.0F && opponent.getHealth() > bot.getHealth()) {
                     if (getEffectiveCobwebCount(bot) > 0 && canUseCobwebByConservation(bot, CobwebType.SPACING_LOW_HP)) {
                         cobwebDelayTicks = 3;
                         spacingCooldownRemaining = SPACING_COOLDOWN_TICKS;
+                    }
+                }
+            }
+
+            // Whenever opponent is running or eating, bot always moves forward + speed boost
+            if (opponent != null && opponent.isAlive()) {
+                boolean oppRunning = isOpponentRunningAway(opponent, bot);
+                boolean oppEating = isHoldingFood(opponent);
+                if (oppRunning || oppEating) {
+                    applySpeedBoost13x(client, 15);
+                    if (!spacingRetreatingWithGapple && surroundEscapeTicks <= 0) {
+                        sendCommand(client, "player " + botName + " move forward");
                     }
                 }
             }
@@ -1023,6 +1152,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
 
     private boolean isHighPriorityMovementActive() {
         return spacingRetreatingWithGapple
+            || surroundEscapeTicks > 0
+            || spinTicksRemaining > 0
             || webJumpLeftActive
             || superSpacingMode
             || dodgeMovingLeft
@@ -1032,6 +1163,417 @@ public class PvPBotLT4Client implements ClientModInitializer {
             || windChargeTechStep > 0
             || spearTechStep > 0
             || webBubblePhase > 0;
+    }
+
+    private void tickStrafeAndTapBack(Minecraft client, Player bot) {
+        if (strafeTicksRemaining > 0) {
+            strafeTicksRemaining--;
+            if (strafeForwardActive) {
+                sendCommand(client, "player " + botName + " move forward");
+            }
+            if (strafeSideDir != null) {
+                sendCommand(client, "player " + botName + " " + strafeSideDir);
+            }
+            if (strafeTicksRemaining == 0) {
+                strafeForwardActive = false;
+                strafeSideDir = null;
+                sendCommand(client, "player " + botName + " move");
+            }
+        }
+
+        // Post-hit ground tap-back: stop move -> +1t move backward -> 2 ticks -> stop move
+        if (postHitBackStep > 0) {
+            switch (postHitBackStep) {
+                case 1 -> postHitBackStep = 2; // 1 tick after stop move
+                case 2 -> {
+                    sendCommand(client, "player " + botName + " move backward");
+                    postHitBackStep = 3; // 2nd tick of move backward
+                }
+                case 3 -> {
+                    sendCommand(client, "player " + botName + " move backward");
+                    postHitBackStep = 4; // next tick: stop move
+                }
+                case 4 -> {
+                    sendCommand(client, "player " + botName + " move");
+                    postHitBackStep = 0;
+                }
+            }
+        }
+    }
+
+    private void startPostHitStopAndTapBack(Minecraft client, Player bot) {
+        // Always stop strafe/move immediately after a hit
+        strafeTicksRemaining = 0;
+        strafeForwardActive = false;
+        strafeSideDir = null;
+        sendCommand(client, "player " + botName + " move");
+
+        // Almost every hit (90%) when bot is on ground: stop move -> 1t later move backward for 2 ticks -> stop move
+        if (bot.onGround() && postHitBackStep == 0 && RANDOM.nextFloat() < 0.90F) {
+            postHitBackStep = 1;
+        }
+    }
+
+    private void handleSpinAroundOpponent(Minecraft client, Player bot, Player opponent, boolean botTouchingCobweb) {
+        if (spinTicksRemaining > 0) {
+            // Stops if opponent runs or eats
+            if (opponent != null && opponent.isAlive() && (isOpponentRunningAway(opponent, bot) || isHoldingFood(opponent))) {
+                stopSpinAround(client);
+                return;
+            }
+            spinTicksRemaining--;
+            if (!botTouchingCobweb && !spinJumping) {
+                spinJumping = true;
+                sendCommand(client, "player " + botName + " jump continuous");
+            }
+            sendCommand(client, "player " + botName + " move left");
+            sendCommand(client, "player " + botName + " move forward");
+            if (spinTicksRemaining == 0) {
+                stopSpinAround(client);
+            }
+            return;
+        }
+
+        if (spinCooldownTicks > 0 || botTouchingCobweb || isHighPriorityMovementActive()) {
+            return;
+        }
+
+        if (opponent != null && opponent.isAlive()
+            && !isOpponentRunningAway(opponent, bot)
+            && !isHoldingFood(opponent)
+            && bot.distanceTo(opponent) <= 5.5
+            && RANDOM.nextFloat() < 0.04F) {
+            spinTicksRemaining = randomRange(60, 100); // 3-5 seconds
+            spinCooldownTicks = randomRange(140, 220);
+            spinJumping = true;
+            sendCommand(client, "player " + botName + " jump continuous");
+            sendCommand(client, "player " + botName + " move left");
+            sendCommand(client, "player " + botName + " move forward");
+        }
+    }
+
+    private static void stopSpinAround(Minecraft client) {
+        boolean hadSpin = spinTicksRemaining > 0 || spinJumping;
+        spinTicksRemaining = 0;
+        if (spinJumping) {
+            spinJumping = false;
+            if (client != null && client.player != null) {
+                sendCommand(client, "player " + botName + " jump");
+            }
+        }
+        if (hadSpin && client != null && client.player != null) {
+            sendCommand(client, "player " + botName + " move");
+        }
+    }
+
+    private void handleSurroundBackwardStep(Minecraft client, Player bot) {
+        Level level = client.level;
+        if (level == null) return;
+
+        if (surroundEscapeTicks > 0) {
+            surroundEscapeTicks--;
+            sendCommand(client, "player " + botName + " move backward");
+            if (surroundEscapeSideDir != null) {
+                sendCommand(client, "player " + botName + " " + surroundEscapeSideDir);
+            }
+            if (!isSurroundedByCobwebs(level, bot) || surroundEscapeTicks == 0) {
+                stopSurroundEscape(client);
+            }
+            return;
+        }
+
+        if (surroundEscapeCooldown > 0 || spacingRetreatingWithGapple) {
+            return;
+        }
+
+        if (isSurroundedByCobwebs(level, bot) && RANDOM.nextFloat() < 0.12F) {
+            surroundEscapeTicks = randomRange(4, 8);
+            surroundEscapeCooldown = randomRange(30, 55);
+            surroundEscapeSideDir = chooseSideAwayFromCobwebs(level, bot);
+            sendCommand(client, "player " + botName + " move backward");
+            if (surroundEscapeSideDir != null) {
+                sendCommand(client, "player " + botName + " " + surroundEscapeSideDir);
+            }
+        }
+    }
+
+    private static void stopSurroundEscape(Minecraft client) {
+        boolean wasEscaping = surroundEscapeTicks > 0 || surroundEscapeSideDir != null;
+        surroundEscapeTicks = 0;
+        surroundEscapeSideDir = null;
+        if (wasEscaping && client != null && client.player != null) {
+            sendCommand(client, "player " + botName + " move");
+        }
+    }
+
+    private boolean isSurroundedByCobwebs(Level level, Player bot) {
+        BlockPos base = bot.blockPosition();
+        int webSides = 0;
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            BlockPos p = base.relative(dir);
+            if (level.getBlockState(p).is(Blocks.COBWEB) || level.getBlockState(p.above()).is(Blocks.COBWEB)) {
+                webSides++;
+            }
+        }
+        return webSides >= 2;
+    }
+
+    private String chooseSideAwayFromCobwebs(Level level, Player bot) {
+        Vec3 look = bot.getLookAngle().normalize();
+        Vec3 flatLook = new Vec3(look.x, 0, look.z);
+        if (flatLook.lengthSqr() < 0.001) flatLook = new Vec3(0, 0, 1);
+        else flatLook = flatLook.normalize();
+        Vec3 flatRight = new Vec3(-flatLook.z, 0, flatLook.x);
+
+        BlockPos leftPos = BlockPos.containing(bot.getX() - flatRight.x * 1.2, bot.getY(), bot.getZ() - flatRight.z * 1.2);
+        BlockPos rightPos = BlockPos.containing(bot.getX() + flatRight.x * 1.2, bot.getY(), bot.getZ() + flatRight.z * 1.2);
+
+        boolean webOnLeft = level.getBlockState(leftPos).is(Blocks.COBWEB) || level.getBlockState(leftPos.above()).is(Blocks.COBWEB);
+        boolean webOnRight = level.getBlockState(rightPos).is(Blocks.COBWEB) || level.getBlockState(rightPos.above()).is(Blocks.COBWEB);
+
+        if (webOnLeft && !webOnRight) return "move right";
+        if (webOnRight && !webOnLeft) return "move left";
+        return RANDOM.nextBoolean() ? "move left" : "move right";
+    }
+
+    private void tryPlaceLowHpInsideCobweb(Minecraft client, Player bot, Player opponent) {
+        Level level = client.level;
+        if (level == null) return;
+        BlockPos targetPos = opponent.blockPosition();
+        // Make sure it doesn't float: require support block underneath and air/non-solid inside
+        if (level.getBlockState(targetPos.below()).isAir() || !level.getBlockState(targetPos.below()).isSolidRender()) {
+            return;
+        }
+        if (!level.getBlockState(targetPos).isAir() && !level.getBlockState(targetPos).is(Blocks.COBWEB)) {
+            return;
+        }
+        if (level.getBlockState(targetPos).is(Blocks.COBWEB)) {
+            return;
+        }
+
+        int webSlot = consumeOneCobweb(bot);
+        if (webSlot == -1) return;
+
+        if (webSlot >= 1 && webSlot <= 9) {
+            sendCommand(client, "player " + botName + " hotbar " + webSlot);
+        }
+        sendCommand(client, "setblock " + targetPos.getX() + " " + targetPos.getY() + " " + targetPos.getZ() + " minecraft:cobweb replace");
+        sendCommand(client, "playsound minecraft:block.cobweb.place block @a " + targetPos.getX() + " " + targetPos.getY() + " " + targetPos.getZ() + " 1.0 1.0");
+        timedCobwebs.add(new TimedCobweb(targetPos, 24)); // 1.2 seconds
+    }
+
+    private void tryPlaceOpponentCobwebWithoutOverwrite(Minecraft client, Player bot, Player opponent) {
+        Level level = client.level;
+        if (level == null) return;
+
+        // Do not overwrite an already-existing cobweb on opponent's foot or head block
+        BlockPos oppFoot = opponent.blockPosition();
+        if (level.getBlockState(oppFoot).is(Blocks.COBWEB) || level.getBlockState(oppFoot.above()).is(Blocks.COBWEB)) {
+            return;
+        }
+
+        // Choose a non-cobweb block at/around opponent with ground support so it doesn't float
+        List<BlockPos> candidates = new ArrayList<>();
+        candidates.add(oppFoot);
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            candidates.add(oppFoot.relative(dir));
+        }
+
+        for (BlockPos cand : candidates) {
+            if (cand.equals(bot.blockPosition()) || cand.equals(bot.blockPosition().above())) continue;
+            if (level.getBlockState(cand).is(Blocks.COBWEB)) continue;
+            if (!level.getBlockState(cand).isAir()) continue;
+            if (level.getBlockState(cand.below()).isAir() || !level.getBlockState(cand.below()).isSolidRender()) continue;
+
+            int webSlot = consumeOneCobweb(bot);
+            if (webSlot == -1) return;
+
+            if (webSlot >= 1 && webSlot <= 9) {
+                sendCommand(client, "player " + botName + " hotbar " + webSlot);
+            }
+            sendCommand(client, "setblock " + cand.getX() + " " + cand.getY() + " " + cand.getZ() + " minecraft:cobweb replace");
+            sendCommand(client, "playsound minecraft:block.cobweb.place block @a " + cand.getX() + " " + cand.getY() + " " + cand.getZ() + " 1.0 1.0");
+            return;
+        }
+    }
+
+    private void tickTimedCobwebs(Minecraft client) {
+        if (timedCobwebs.isEmpty() || client.level == null) return;
+        Iterator<TimedCobweb> it = timedCobwebs.iterator();
+        while (it.hasNext()) {
+            TimedCobweb tc = it.next();
+            int nextTicks = tc.ticksRemaining() - 1;
+            if (nextTicks <= 0) {
+                BlockPos p = tc.pos();
+                if (client.level.getBlockState(p).is(Blocks.COBWEB)) {
+                    sendCommand(client, "setblock " + p.getX() + " " + p.getY() + " " + p.getZ() + " minecraft:air replace");
+                }
+                it.remove();
+            } else {
+                it.set(new TimedCobweb(tc.pos(), nextTicks));
+            }
+        }
+    }
+
+    private void handlePearlAggro(Minecraft client, Player bot, Player opponent, boolean botTouchingCobweb) {
+        Level level = client.level;
+        if (level == null) return;
+
+        // When bot's pearl is thrown, jump once right before it touches the ground
+        if (botPearlInFlight) {
+            botPearlFlightTicks++;
+            ThrownEnderPearl botPearl = findNearestThrownPearl(level, bot.position(), 24.0);
+            boolean nearGround = false;
+            if (botPearl != null) {
+                Vec3 vel = botPearl.getDeltaMovement();
+                BlockPos below = BlockPos.containing(botPearl.getX() + vel.x, botPearl.getY() + vel.y - 0.35, botPearl.getZ() + vel.z);
+                nearGround = vel.y < -0.15 && (!level.getBlockState(below).isAir() || botPearl.onGround());
+            } else if (botPearlFlightTicks >= 10) {
+                nearGround = true;
+            }
+
+            if (nearGround && !botPearlJumpedOnLanding) {
+                botPearlJumpedOnLanding = true;
+                if (!botTouchingCobweb) {
+                    sendCommand(client, "player " + botName + " jump once");
+                }
+                botPearlInFlight = false;
+                botPearlFlightTicks = 0;
+            } else if (botPearlFlightTicks >= 35) {
+                botPearlInFlight = false;
+                botPearlFlightTicks = 0;
+            }
+        }
+
+        if (pearlAggroCooldownTicks > 0 || opponent == null || !opponent.isAlive()) {
+            return;
+        }
+
+        // PearlChase doesn't work when bot has Elytra + Mace + Fireworks in inventory and opponent pearls
+        if (hasElytraMaceAndFireworks(bot)) {
+            return;
+        }
+
+        int pearlSlot = findPearlHotbarSlot(bot);
+        if (pearlSlot == -1) {
+            return; // Realistic: requires pearl in inventory/hotbar
+        }
+
+        ThrownEnderPearl oppPearl = findNearestThrownPearl(level, opponent.position(), 18.0);
+        boolean oppThrewPearl = oppPearl != null;
+        boolean oppLowWithBotHigherHp = opponent.getHealth() <= 8.0F && bot.getHealth() > opponent.getHealth();
+        boolean ignoreHeartsCondition = oppThrewPearl && RANDOM.nextFloat() < 0.35F;
+
+        if (!oppLowWithBotHigherHp && !ignoreHeartsCondition) {
+            return;
+        }
+
+        // 95% chase chance
+        if (RANDOM.nextFloat() > 0.95F) {
+            return;
+        }
+
+        // Trajectory prediction for aiming at opponent's pearl / target landing spot
+        Vec3 aimTarget = predictPearlTrajectoryTarget(level, bot, opponent, oppPearl);
+        float[] rot = computeLookYawPitch(bot.getEyePosition(1.0F), aimTarget);
+
+        pearlAggroCooldownTicks = 60;
+        consumeOnePearlFromInventory(bot);
+        sendCommand(client, "player " + botName + " hotbar " + pearlSlot);
+        sendCommand(client, "execute as " + botName + " at " + botName + " run rotate @s " + String.format(java.util.Locale.ROOT, "%.1f %.1f", rot[0], rot[1]));
+        sendCommand(client, "player " + botName + " use once");
+
+        botPearlInFlight = true;
+        botPearlFlightTicks = 0;
+        botPearlJumpedOnLanding = false;
+    }
+
+    private ThrownEnderPearl findNearestThrownPearl(Level level, Vec3 nearPos, double radius) {
+        List<ThrownEnderPearl> pearls = level.getEntitiesOfClass(
+            ThrownEnderPearl.class,
+            new AABB(nearPos.x - radius, nearPos.y - radius, nearPos.z - radius, nearPos.x + radius, nearPos.y + radius, nearPos.z + radius)
+        );
+        ThrownEnderPearl best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (ThrownEnderPearl p : pearls) {
+            if (!p.isAlive()) continue;
+            double dSq = p.position().distanceToSqr(nearPos);
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    // Projectile trajectory compensation: simulates pearl step motion + gravity (0.03 per tick, drag 0.99)
+    private Vec3 predictPearlTrajectoryTarget(Level level, Player bot, Player opponent, ThrownEnderPearl oppPearl) {
+        if (oppPearl != null) {
+            Vec3 pos = oppPearl.position();
+            Vec3 vel = oppPearl.getDeltaMovement();
+            for (int t = 0; t < 10; t++) {
+                Vec3 nextPos = pos.add(vel);
+                BlockPos bp = BlockPos.containing(nextPos);
+                if (!level.getBlockState(bp).isAir()) {
+                    return Vec3.atCenterOf(bp);
+                }
+                pos = nextPos;
+                vel = new Vec3(vel.x * 0.99, vel.y * 0.99 - 0.03, vel.z * 0.99);
+            }
+            return pos;
+        }
+        return opponent.getEyePosition(1.0F);
+    }
+
+    private float[] computeLookYawPitch(Vec3 from, Vec3 to) {
+        double dx = to.x - from.x;
+        double dy = to.y - from.y;
+        double dz = to.z - from.z;
+        double horiz = Math.hypot(dx, dz);
+        float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        // Slight upward pitch compensation for pearl arc drop over distance
+        double arcLift = Math.min(0.35, horiz * 0.025);
+        float pitch = (float) -Math.toDegrees(Math.atan2(dy + arcLift, Math.max(0.001, horiz)));
+        return new float[]{yaw, pitch};
+    }
+
+    private boolean hasElytraMaceAndFireworks(Player bot) {
+        boolean hasElytra = bot.getItemBySlot(EquipmentSlot.CHEST).is(Items.ELYTRA);
+        boolean hasMace = false;
+        boolean hasFirework = false;
+        for (int i = 0; i < bot.getInventory().getContainerSize(); i++) {
+            ItemStack st = bot.getInventory().getItem(i);
+            if (st.isEmpty()) continue;
+            if (st.is(Items.ELYTRA)) hasElytra = true;
+            if (st.getItem() instanceof MaceItem || st.is(Items.MACE)) hasMace = true;
+            if (st.is(Items.FIREWORK_ROCKET)) hasFirework = true;
+        }
+        return hasElytra && hasMace && hasFirework;
+    }
+
+    private int findPearlHotbarSlot(Player bot) {
+        for (int i = 0; i < 9; i++) {
+            ItemStack st = bot.getInventory().getItem(i);
+            if (!st.isEmpty() && st.is(Items.ENDER_PEARL) && st.getCount() > 0) {
+                return i + 1;
+            }
+        }
+        return -1;
+    }
+
+    private void consumeOnePearlFromInventory(Player bot) {
+        for (int i = 0; i < bot.getInventory().getContainerSize(); i++) {
+            ItemStack st = bot.getInventory().getItem(i);
+            if (!st.isEmpty() && st.is(Items.ENDER_PEARL) && st.getCount() > 0) {
+                st.shrink(1);
+                return;
+            }
+        }
+    }
+
+    private boolean isOpponentRunningAway(Player opponent, Player bot) {
+        if (opponent == null || bot == null) return false;
+        return !isGenerallyFacing(opponent, bot) && opponent.getDeltaMovement().horizontalDistanceSqr() > 0.012;
     }
 
     // Upgraded aggro: jumps continuously while moving forward + either left or right, triggered more often
@@ -1063,9 +1605,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
             return;
         }
 
-        if (opponent != null && opponent.isAlive() && bot.distanceTo(opponent) <= 11.0 && RANDOM.nextFloat() < 0.55F) {
+        if (opponent != null && opponent.isAlive() && bot.distanceTo(opponent) <= 11.0 && RANDOM.nextFloat() < 0.65F) {
             aggroActiveTicks = randomRange(10, 18);
-            aggroCooldownTicks = randomRange(5, 10);
+            aggroCooldownTicks = randomRange(4, 8);
             aggroSideMoveDir = RANDOM.nextBoolean() ? "move left" : "move right";
             continuousJumpingForAggro = true;
             sendCommand(client, "player " + botName + " jump continuous");
@@ -1168,10 +1710,8 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
     }
 
-    // WindCharge sequence:
-    // Tick 0: look down -> Step 2 (+1t): hotbar windcharge -> Step 3 (+1t): jump once -> Step 4 (+1t): use once
     private void startWindChargeSequence(Minecraft client, Player bot, int wcSlot, boolean allowSpearCombo) {
-        windChargeTechCooldownRemaining = WINDCHARGE_TECH_COOLDOWN_TICKS; // 5s (100t) cooldown
+        windChargeTechCooldownRemaining = WINDCHARGE_TECH_COOLDOWN_TICKS;
         windChargeHotbarSlot = wcSlot;
         sendCommand(client, "execute as " + botName + " at " + botName + " run rotate @s ~ 90");
         windChargeTechStep = 2;
@@ -1183,18 +1723,15 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
     }
 
-    // Spear sequence:
-    // Tick 0: bot jumps once -> Step 2 (+1t): bot hotbars spear -> Step 3 (+1t): bot attacks once, holds spear 5 ticks total, then holds gapple
     private void startSpearSequence(Minecraft client, Player bot, int spearHotbar) {
-        spearTechCooldownRemaining = SPEAR_TECH_COOLDOWN_TICKS; // 5s (100t) cooldown
+        spearTechCooldownRemaining = SPEAR_TECH_COOLDOWN_TICKS;
         int gapSlot = findBestFoodHotbarSlot(bot);
         spearReturnFoodSlot = gapSlot != -1 ? gapSlot : 1;
         spearActiveSlot = spearHotbar;
         spearHoldTicksElapsed = 0;
 
-        // Tick 0: bot jumps once
         sendCommand(client, "player " + botName + " jump once");
-        spearTechStep = 2; // Next tick (+1t): hotbar spear
+        spearTechStep = 2;
     }
 
     private void tickWindChargeAndSpearTechs(Minecraft client, Player bot, boolean botTouchingCobweb) {
@@ -1213,10 +1750,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        // WindCharge 1-tick step chain:
-        // Step 2 (+1t after look down): bot hotbars windcharge
-        // Step 3 (+1t after hotbar): bot jumps once
-        // Step 4 (+1t after jump): bot uses once, then equips gapple for eating sound illusion
         if (windChargeTechStep == 2) {
             int slot = windChargeHotbarSlot != -1 ? windChargeHotbarSlot : findHotbarSlot(bot, stack -> !stack.isEmpty() && stack.is(Items.WIND_CHARGE));
             if (slot != -1) {
@@ -1249,7 +1782,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
             windChargeHotbarSlot = -1;
         }
 
-        // Delayed spear sequence after windcharge
         if (pendingPostWindChargeSpearTicks > 0) {
             pendingPostWindChargeSpearTicks--;
             if (pendingPostWindChargeSpearTicks == 0 && spearEnabled && spearTechCooldownRemaining <= 0) {
@@ -1260,9 +1792,6 @@ public class PvPBotLT4Client implements ClientModInitializer {
             }
         }
 
-        // Spear 1-tick step chain:
-        // Step 2 (+1t after jump once): bot hotbars spear
-        // Step 3 (+1t after hotbar spear): bot attacks once (dropping shield first if holding weapon), holds spear 5 ticks total, then holds gapple again
         if (spearTechStep == 2) {
             int slot = spearActiveSlot != -1 ? spearActiveSlot : findLungeSpearHotbarSlot(bot);
             if (slot != -1) {
@@ -2259,8 +2788,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
 
         boolean oppHoldingWeapon = opponent != null && opponent.isAlive() && isWeaponItem(opponent.getMainHandItem());
-        boolean oppRunningAway = opponent != null && !isGenerallyFacing(opponent, bot)
-            && opponent.getDeltaMovement().horizontalDistanceSqr() > 0.015;
+        boolean oppRunningAway = isOpponentRunningAway(opponent, bot);
 
         if (!oppHoldingWeapon || oppRunningAway) {
             if (botForcedShieldActive) {
@@ -2648,6 +3176,9 @@ public class PvPBotLT4Client implements ClientModInitializer {
             tryAttackWithShieldDrop(client, bot, false);
         }
 
+        // Stop move immediately after a hit + optional 1t-later backward tap-back on ground
+        startPostHitStopAndTapBack(client, bot);
+
         if (!strafeEnabled) {
             return;
         }
@@ -2660,7 +3191,7 @@ public class PvPBotLT4Client implements ClientModInitializer {
         }
 
         if (strafeTicksRemaining <= 0 && isAllowedStrafeHand(opponent)) {
-            triggerStrafe();
+            triggerStrafe(opponent);
         }
     }
 
@@ -2816,48 +3347,32 @@ public class PvPBotLT4Client implements ClientModInitializer {
         return client.getConnection().getPlayerInfo(player.getUUID()) != null;
     }
 
-    private void triggerStrafe() {
+    private void triggerStrafe(Player targetPlayer) {
         Minecraft client = Minecraft.getInstance();
         if (client.player == null) return;
-        if (isHighPriorityMovementActive()) return;
+        if (isHighPriorityMovementActive() || postHitBackStep > 0) return;
 
         Player bot = findBotEntity(client);
         boolean botTouchingCobweb = bot != null && isEntityTouchingAnyCobweb(client.level, bot);
 
-        int roll = RANDOM.nextInt(5);
-
-        switch (roll) {
-            case 0 -> {
-                sendCommand(client, "player " + botName + " move left");
-                pendingStrafeStopCommand = "player " + botName + " move";
-                strafeTicksRemaining = randomRange(2, 5);
+        // Old strafing works 35% only and only when opponent's shield is disabled
+        boolean oppShieldDisabled = targetPlayer != null && !isEntityShielding(targetPlayer);
+        if (oppShieldDisabled && RANDOM.nextFloat() < 0.35F && RANDOM.nextBoolean()) {
+            if (!botTouchingCobweb) {
+                sendCommand(client, "player " + botName + " jump once");
             }
-            case 1 -> {
-                sendCommand(client, "player " + botName + " move right");
-                pendingStrafeStopCommand = "player " + botName + " move";
-                strafeTicksRemaining = randomRange(2, 5);
-            }
-            case 2 -> {
-                if (!botTouchingCobweb) {
-                    sendCommand(client, "player " + botName + " jump once");
-                }
-                pendingStrafeStopCommand = null;
-                strafeTicksRemaining = 0;
-            }
-            case 3 -> {
-                sendCommand(client, "player " + botName + " move backward");
-                pendingStrafeStopCommand = "player " + botName + " move";
-                strafeTicksRemaining = randomRange(2, 4);
-            }
-            case 4 -> {
-                sendCommand(client, "player " + botName + " sneak");
-                if (!botTouchingCobweb) {
-                    sendCommand(client, "player " + botName + " jump once");
-                }
-                pendingStrafeStopCommand = "player " + botName + " unsneak";
-                strafeTicksRemaining = randomRange(2, 4);
-            }
+            strafeForwardActive = false;
+            strafeSideDir = null;
+            strafeTicksRemaining = 0;
+            return;
         }
+
+        // Other strafing: move forward and left or forward and right for 6-10 ticks (stops on hit)
+        strafeForwardActive = true;
+        strafeSideDir = RANDOM.nextBoolean() ? "move left" : "move right";
+        strafeTicksRemaining = randomRange(6, 10);
+        sendCommand(client, "player " + botName + " move forward");
+        sendCommand(client, "player " + botName + " " + strafeSideDir);
     }
 
     private static void stopAnklesBreaker(Minecraft client) {
@@ -2906,11 +3421,13 @@ public class PvPBotLT4Client implements ClientModInitializer {
     }
 
     private static void cancelStrafe(Minecraft client) {
-        if (pendingStrafeStopCommand != null && client != null && client.player != null) {
-            sendCommand(client, pendingStrafeStopCommand);
-        }
-        pendingStrafeStopCommand = null;
+        boolean active = strafeTicksRemaining > 0 || strafeForwardActive || strafeSideDir != null;
+        strafeForwardActive = false;
+        strafeSideDir = null;
         strafeTicksRemaining = 0;
+        if (active && client != null && client.player != null) {
+            sendCommand(client, "player " + botName + " move");
+        }
     }
 
     private static void sendCommand(Minecraft client, String commandWithoutSlash) {
